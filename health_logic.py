@@ -847,17 +847,86 @@ def _night_fragments(data: dict) -> list[str]:
     return frags
 
 
+# ---------------------------------------------------------------------------
+# 活动分级：把「今天走了多少步」翻译成一句人话，供早报补注 / 聊天备忘用。
+# 只做描述，不做判罚——她宅一天也不是错，语气由角色自己把握。
+# ---------------------------------------------------------------------------
+
+ACTIVITY_NONE = "none"      # 没有当天数据 / 数据不是今天的 / 太早不该下结论
+ACTIVITY_LOW = "low"        # 几乎没动，大概率宅着
+ACTIVITY_SLIGHT = "slight"  # 零星走动，基本没出门
+ACTIVITY_HIGH = "high"      # 活动量很大，可能一直在外面
+
+ACTIVITY_NOTES: dict[str, str] = {
+    ACTIVITY_LOW: "几乎没动，大概率在家待着",
+    ACTIVITY_SLIGHT: "只走了一点，基本没出门",
+    ACTIVITY_HIGH: "走了不少，可能一直在外面",
+}
+
+
+def activity_status(
+    data: dict | None,
+    now: datetime | None = None,
+    low_max: int = 500,
+    slight_max: int = 3000,
+    high_min: int = 6000,
+    skip_before_hour: int = 12,
+) -> str:
+    """按步数把当天活动量分成 4 档。任何异常都返回 ACTIVITY_NONE（宁缺毋滥）。
+
+    - 数据日期不是「今天」→ 不判定（旧数据不能说成今天的事）；
+    - 服务器时间早于 skip_before_hour 点 → 不判定（上午八百步很正常，
+      到中午才看得出「今天有没有出门」）；
+    - 步数缺失 / <= 0 → 不判定。
+    """
+    if not isinstance(data, dict):
+        return ACTIVITY_NONE
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    date_field = str(data.get("date") or "").strip()
+    if date_field and date_field != today:
+        return ACTIVITY_NONE
+    try:
+        steps = int(float(data.get("steps")))
+    except (TypeError, ValueError):
+        return ACTIVITY_NONE
+    if steps <= 0:
+        return ACTIVITY_NONE
+    try:
+        if int(skip_before_hour) > 0 and now.hour < int(skip_before_hour):
+            return ACTIVITY_NONE
+    except (TypeError, ValueError):
+        pass
+    low_max = max(0, int(low_max))
+    slight_max = max(low_max, int(slight_max))
+    high_min = max(slight_max, int(high_min))
+    if steps < low_max:
+        return ACTIVITY_LOW
+    if steps < slight_max:
+        return ACTIVITY_SLIGHT
+    if steps >= high_min:
+        return ACTIVITY_HIGH
+    return ACTIVITY_NONE
+
+
+def activity_note(data: dict | None) -> str | None:
+    """早报用的短注：「（几乎没动，大概率在家待着）」。不判定时返回 None。"""
+    status = activity_status(data, skip_before_hour=0)
+    return ACTIVITY_NOTES.get(status)
+
+
 def _day_fragments(data: dict) -> list[str]:
     """「今天」组：步数、距离、爬楼、喝水、活动环、运动、步行心率、体重。"""
     frags: list[str] = []
+    note = activity_note(data)
 
     steps = _fmt_number(data.get("steps"))
     if steps is not None:
-        frags.append(f"{steps} 步")
+        frags.append(f"{steps} 步（{note}）" if note else f"{steps} 步")
 
     distance = _fmt_number(data.get("distance_km"))
     if distance is not None:
-        frags.append(f"走/跑 {distance}km")
+        frags.append(f"走/跑 {distance}km" + (f"（{note}）" if note else ""))
 
     flights = _fmt_number(data.get("flights"))
     if flights is not None:

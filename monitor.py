@@ -357,7 +357,7 @@ class HealthMonitor:
 
         alerts.append({
             "type": "period_started",
-            "hint": "她今天是经期第一天，身体容易累、肚子可能不舒服，特别怕凉，提醒她温水备好、别硬撑。",
+            "hint": "她今天来月经第一天，肚子可能不舒服、特别怕凉，提醒她温水备好、别硬撑；可以直接说月经，不用回避。",
         })
 
     def _period_daily_care_enabled(self) -> bool:
@@ -395,13 +395,15 @@ class HealthMonitor:
         high_step_thresh = int(self.config.get("period_daily_step_threshold", 7000))
         if steps is not None and steps >= high_step_thresh:
             hint = (
-                f"她正在经期第 {period_day} 天，而且今天已经走了 {steps} 步，"
-                f"身体容易酸胀疲倦，提醒她快坐下或躺着歇歇，别走那么多路，揉揉腰。"
+                f"她月经第 {period_day} 天了，而且今天已经走了 {steps} 步，"
+                f"身体容易酸胀疲倦，提醒她快坐下或躺着歇歇，别走那么多路，揉揉腰；"
+                f"直接说月经，别绕成「那几天」。"
             )
         else:
             hint = (
-                f"她正在经期第 {period_day} 天，"
-                f"顺口叮嘱她温水常备，凉的放旁边晾着等放常温再喝，别碰冰的，多注意休息。"
+                f"她月经第 {period_day} 天了，"
+                f"顺口叮嘱她温水常备，凉的放旁边晾着等放常温再喝，别碰冰的，多注意休息；"
+                f"直接说月经，别绕弯。"
             )
 
         alerts.append({
@@ -452,8 +454,8 @@ class HealthMonitor:
         alerts.append({
             "type": "period_soon",
             "hint": (
-                f"按她的周期推算，大约还有 {left} 天来经期，"
-                f"可以提醒她提前备着点、别贪凉。"
+                f"按她的周期推算，大约还有 {left} 天来月经，"
+                f"可以提醒她提前备着点、这几天别贪凉；直接说月经就行。"
             ),
         })
 
@@ -467,7 +469,7 @@ class HealthMonitor:
         day = period.get("period_day") if period.get("in_period") else None
         if not day:
             return
-        tag = f"（她正在经期第 {day} 天）"
+        tag = f"（她今天月经第 {day} 天）"
         for a in alerts:
             # 经期规则自己的提示不必再叠一层经期语境
             if str(a.get("type", "")).startswith("period_"):

@@ -30,6 +30,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 from aiohttp import web
 
 
@@ -39,10 +40,10 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from . import chat_care, health_logic, milktea, mirror_life, mirror_logic
+from . import chat_care, health_logic
+from . import llm as care_llm
 from .care_guard import CareGuard
 from .config_compat import migrate_and_wrap
-from .mirror_store import MirrorStore
 from .monitor import HealthMonitor
 
 # 插件目录名，同时用作数据子目录名。数据存在 AstrBot 的 data 目录下，
@@ -69,7 +70,7 @@ MAX_BODY_BYTES = 64 * 1024
 INJECT_SENDER_NAME = "event_bridge"
 
 
-@register(PLUGIN_DIR_NAME, "pupotato", "接收手机推送的健康数据并存储，提供一个工具供角色读取最近的身体状态。", "2.2.0")
+@register(PLUGIN_DIR_NAME, "pupotato", "接收手机推送的健康数据并存储，提供一个工具供角色读取最近的身体状态。", "2.4.0")
 class HealthBridge(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -82,9 +83,11 @@ class HealthBridge(Star):
         self._site: web.TCPSite | None = None
         self._listen_port: int = 0
         self._listen_error: str = ""
+        # 公网 IP 探测：结果缓存，供 /health setup 秒回
+        self._public_ip: str = ""
+        self._public_ip_ts: float = 0.0
+        self._public_ip_task: asyncio.Task | None = None
         self._last_event: AstrMessageEvent | None = None
-        self._pending_mirror_record: dict | None = None
-        self._mirror_data_task: asyncio.Task | None = None
 
         # 健康异常检测 + 主动关怀
         self.monitor = HealthMonitor(data_dir=self._data_dir, config=self.config)
@@ -96,14 +99,9 @@ class HealthBridge(Star):
         )
         # monitor.scan() 的短时缓存（她连发几条消息时避免重复读盘）
         self._chat_scan_cache: tuple[float, list] = (0.0, [])
+        # 当天数据的短时缓存（活动备忘用，同样避免连发消息时重复读盘）
+        self._health_cache: tuple[float, dict | None] = (0.0, None)
         self._monitor_task: asyncio.Task | None = None
-        # 沈星回身体镜像：按会话存，后台生成不阻塞回复
-        self.mirror_store = MirrorStore(self._data_dir)
-        self._mirror_task: asyncio.Task | None = None
-        self._mirror_data_task: asyncio.Task | None = None
-        self._mirror_lock = asyncio.Lock()
-        self._mirror_last_tick = 0.0
-        self._mirror_last_error = ""
         # 运行时开关（/health on|off 会即时改它，不依赖 config 写回）
         self._monitor_runtime_enabled: bool = bool(
             self.config.get("monitor_enabled", True)
@@ -125,9 +123,6 @@ class HealthBridge(Star):
             return
         self._last_event = event
         self.guard.record_user_message()
-        # 身体镜像：任何一句真人对话都算「有对话」，用于判断是否满 2 小时没说话
-        if bool(self.config.get("mirror_enabled", True)):
-            await self._mirror_touch_chat(event)
 
     @filter.on_decorating_result(priority=1)
     async def on_bot_reply(self, event: AstrMessageEvent):
@@ -135,360 +130,10 @@ class HealthBridge(Star):
         if not await self._is_session_enabled(event):
             return
         try:
-            result = event.get_result()
-            for comp in getattr(result, "chain", None) or []:
-                if (
-                    getattr(comp, "type", "") == "Plain"
-                    or type(comp).__name__ == "Plain"
-                ) and hasattr(comp, "text"):
-                    comp.text = mirror_logic.strip_heart_tags(comp.text)
-        except Exception:
-            logger.exception("[Xavier_care] 兜底清理身体镜像标签失败（不影响发送）")
-        try:
             if event.is_private_chat():
                 self.guard.record_bot_reply()
         except Exception:
             logger.exception("[Xavier_care] 记录机器人发送时间失败")
-
-    @filter.on_llm_response(priority=90)
-    async def on_llm_response(
-        self, event: AstrMessageEvent, response: LLMResponse
-    ) -> None:
-        """主回复里顺手带来的 <xavier_heart> 标签：解析、落盘、删掉标签。
-
-        不再额外调用模型；标签缺失或 JSON 坏掉都只跳过，不影响她正常回复。
-        优先级低于 Xavier_Hub 的 100，确保心声先提取，再处理心率标签。
-        """
-        if not response:
-            return
-
-        # 绝对兜底剥离：比 active_function(priority=0) 先跑，无条件剥离 response.completion_text
-        raw = response.completion_text or ""
-        cleaned = mirror_logic.strip_heart_tags(raw)
-        if cleaned != raw:
-            response.completion_text = cleaned
-
-        try:
-            if not await self._is_session_enabled(event):
-                return
-            if not bool(self.config.get("mirror_enabled", True)):
-                return
-            if not event.is_private_chat() or self._is_injected_event(event):
-                return
-            umo = self._mirror_resolve_umo(event)
-            if not umo:
-                return
-            parsed, _ = mirror_logic.extract_heart_payload(raw)
-            if not parsed:
-                return
-            await self._mirror_apply_response(umo, parsed)
-        except Exception:
-            logger.exception("[Xavier_care] 解析对话心率失败（不影响回复）")
-
-    def _mirror_resolve_umo(self, event: AstrMessageEvent) -> str:
-        """只在固定会话里工作；别的会话一律返回空，整条链路不落盘。"""
-        target = str(self.config.get("mirror_target_umo") or "").strip()
-        if not target:
-            target = DEFAULT_TARGET_UMO
-        return target if event.unified_msg_origin == target else ""
-
-    async def _mirror_touch_chat(self, event: AstrMessageEvent) -> None:
-        """记下最近一次真人对话时间，供静息补点判断「多久没说话」。"""
-        try:
-            umo = self._mirror_resolve_umo(event)
-            if not umo:
-                return
-            now = datetime.now()
-            date_str = now.strftime("%Y-%m-%d")
-            async with self._mirror_lock:
-                await asyncio.to_thread(
-                    self._mirror_touch_sync, umo, date_str, now
-                )
-        except Exception:
-            logger.exception("[Xavier_care] 记录对话时间失败（不影响回复）")
-
-    def _mirror_touch_sync(self, umo: str, date_str: str, now: datetime) -> None:
-        state = self.mirror_store.load(umo, date_str)
-        if not isinstance(state, dict) or not state:
-            state = {
-                "version": 1,
-                "date": date_str,
-                "name": str(self.config.get("mirror_name") or "沈星回"),
-                "umo": umo,
-                "points": [],
-                "current": {},
-            }
-        state["last_chat_at"] = now.strftime("%Y-%m-%d %H:%M:%S")
-        self.mirror_store.save(umo, date_str, state)
-
-    async def _mirror_apply_response(self, umo: str, parsed: dict) -> None:
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        decay = int(self.config.get("mirror_decay_minutes", 25) or 25)
-        gap = int(self.config.get("mirror_emotion_gap_minutes", 5) or 5)
-        limit = int(self.config.get("mirror_daily_emotion_points", 20) or 20)
-        life = await asyncio.to_thread(
-            mirror_life.build_snapshot, self._data_dir, now
-        )
-        cooldown = int(self.config.get("mirror_chat_cooldown_minutes", 20) or 20)
-        async with self._mirror_lock:
-            state = mirror_logic.ensure_state(
-                self.mirror_store.load(umo, date_str),
-                umo,
-                date_str,
-                str(self.config.get("mirror_name") or "沈星回"),
-                life,
-            )
-            if not mirror_logic.chat_prompt_due(state, now, cooldown):
-                return
-            state, result = mirror_logic.apply_dialog_update(
-                state, parsed, life, now, decay, gap, limit
-            )
-            if result == "calm":
-                self.mirror_store.save(umo, date_str, state)
-                self._mirror_last_error = ""
-                return
-            self.mirror_store.save(umo, date_str, state)
-            self._mirror_last_error = ""
-            logger.info(
-                "[Xavier_care] 对话心率已更新："
-                f"{state['current'].get('hr')} bpm / "
-                f"{state['current'].get('emotion')} / {result}"
-            )
-
-    def _mirror_schedule_data_resonance(self, record: dict) -> None:
-        """手机数据上报后，后台跑一次「身体共振」，不阻塞 HTTP。"""
-        if not isinstance(record, dict):
-            return
-        self._pending_mirror_record = dict(record)
-        if self._mirror_data_task and not self._mirror_data_task.done():
-            return
-        self._mirror_data_task = asyncio.create_task(self._mirror_data_worker())
-
-    async def _mirror_data_worker(self) -> None:
-        try:
-            while self._pending_mirror_record:
-                record = self._pending_mirror_record
-                self._pending_mirror_record = None
-                await self._mirror_data_sync(record)
-        except Exception:
-            logger.exception("[Xavier_care] 数据共振失败（不影响上报）")
-        finally:
-            self._mirror_data_task = None
-
-    async def _mirror_data_sync(self, record: dict) -> None:
-        if not bool(self.config.get("mirror_enabled", True)):
-            return
-        if not bool(self.config.get("mirror_data_resonance_enabled", True)):
-            return
-        # 数据推送只负责共振曲线；主动关怀交给 monitor，默认不在这里说话。
-        allow_whisper = bool(
-            self.config.get("mirror_data_whisper_enabled", False)
-        )
-        hr = int(record.get("latest_hr") or 0)
-        if hr <= 0:
-            points = record.get("hr_timeline") or []
-            if isinstance(points, list) and points:
-                hr = int((points[-1] or {}).get("hr") or 0)
-        if hr <= 0:
-            return
-
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        life = await asyncio.to_thread(mirror_life.build_snapshot, self._data_dir, now)
-        umo = self._mirror_default_umo()
-        if not umo:
-            return
-
-        sleep_min = 0
-        sleep = record.get("sleep")
-        if isinstance(sleep, dict):
-            sleep_min = int(sleep.get("duration_min") or 0)
-        facts = [
-            f"她最近心率：{hr} bpm",
-            f"今天步数：{int(record.get('steps') or 0)}",
-            f"今日运动：{int(record.get('exercise_min') or 0)} 分钟",
-        ]
-        if sleep_min:
-            facts.append(f"昨晚睡了：{sleep_min // 60} 小时 {sleep_min % 60} 分")
-        if record.get("resting_hr"):
-            facts.append(f"静息心率：{record.get('resting_hr')} bpm")
-        if record.get("hrv_ms"):
-            facts.append(f"HRV：{record.get('hrv_ms')} ms")
-
-        name = str(self.config.get("mirror_name") or "沈星回")
-        persona = await self._mirror_persona(umo)
-        sep = chr(10)
-        system_prompt = sep.join(
-            p for p in (
-                persona,
-                f"你是{name}。现在用第一人称，像平时一样和她说话。",
-                "不要提手环、手表、心率数字或健康数据，除非她主动问。",
-            ) if p
-        )
-        prompt = sep.join(
-            ["小狗戴着手表，你感应到她的身体状态："]
-            + [f"- {f}" for f in facts]
-            + [
-                f"现在时间：{now.strftime('%H:%M')}",
-                "你自己的身体会跟着轻轻共振。判断她此刻在做什么、累不累、需不需要你开口。",
-                "只输出 JSON，不要 Markdown：",
-                '{"whisper":"想对她说的一句短话，25字内，口语，温柔，不解释数据",'
-                '"emotion":"平静|开心|吃醋|亲昵|激动|疲惫|运动",'
-                '"reason":"二十字内","should_speak":true或false}',
-                "规则：should_speak 只在真的想关心她时填 true，不要每半小时都说话；"
-                "她睡着或数据正常时填 false。",
-                "whisper 只能报备或表达关心，必须是陈述句，禁止提问、追问和问号；"
-                "禁止“问问、感觉怎么样、要不要、是不是、困不困、累不累”。",
-            ]
-        )
-
-        parsed: dict = {}
-        try:
-            provider = self.context.get_using_provider(umo)
-            if provider:
-                resp = await asyncio.wait_for(
-                    provider.text_chat(prompt=prompt, system_prompt=system_prompt),
-                    timeout=25,
-                )
-                parsed = mirror_logic.parse_llm_json(
-                    getattr(resp, "completion_text", "") or ""
-                )
-        except Exception:
-            logger.exception("[Xavier_care] 数据共振生成失败，仅更新心率点")
-            parsed = {}
-
-        whisper = mirror_logic.sanitize_whisper(parsed.get("whisper"))
-        if parsed.get("should_speak") is False:
-            whisper = ""
-        emotion = str(parsed.get("emotion") or "运动").strip()
-        reason = str(parsed.get("reason") or "感应到你在动").strip()
-
-        debounce = int(self.config.get("mirror_data_debounce_minutes", 15) or 15)
-        cool = int(self.config.get("mirror_data_whisper_cooldown_minutes", 40) or 40)
-        async with self._mirror_lock:
-            state = mirror_logic.ensure_state(
-                self.mirror_store.load(umo, date_str),
-                umo,
-                date_str,
-                name,
-                life,
-            )
-            state, result = mirror_logic.apply_data_update(
-                state,
-                life,
-                now,
-                hr,
-                whisper=whisper,
-                emotion=emotion,
-                reason=reason,
-                debounce_minutes=debounce,
-                whisper_cooldown_minutes=cool,
-                allow_whisper=allow_whisper,
-            )
-            self.mirror_store.save(umo, date_str, state)
-            self._mirror_last_error = ""
-        logger.info(
-            f"[Xavier_care] 数据共振：{state['current'].get('hr')} bpm / {result}"
-        )
-        if result == "point_whisper" and whisper:
-            ok = await self._send_direct(umo, whisper)
-            if not ok:
-                logger.warning("[Xavier_care] 数据共振私语发送失败")
-
-    def _mirror_default_umo(self) -> str:
-        """主动推送的目标：固定会话优先，没配就用默认 QQ 会话。"""
-        target = str(self.config.get("mirror_target_umo") or "").strip()
-        return target or DEFAULT_TARGET_UMO
-
-    async def _mirror_persona(self, umo: str) -> str:
-        try:
-            pm = getattr(self.context, "persona_manager", None)
-            if pm is None:
-                return ""
-            persona = await pm.get_default_persona_v3(umo=umo)
-            if not persona:
-                persona = await pm.get_default_persona_v3()
-            if isinstance(persona, dict):
-                return str(persona.get("prompt") or "").strip()
-            return str(getattr(persona, "system_prompt", "") or "").strip()
-        except Exception:
-            logger.exception("[Xavier_care] 读取人格失败，使用内置口吻")
-            return ""
-
-    async def _mirror_tick(self) -> None:
-        """静息补点：只补当前时刻，不回头伪造早上的点。"""
-        if not bool(self.config.get("mirror_enabled", True)):
-            return
-        hours = int(self.config.get("mirror_auto_rest_hours", 2) or 0)
-        if hours <= 0:
-            return
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        decay = int(self.config.get("mirror_decay_minutes", 25) or 25)
-        guard = int(self.config.get("mirror_auto_rest_recent_guard_minutes", 30) or 0)
-        life = await asyncio.to_thread(mirror_life.build_snapshot, self._data_dir, now)
-        for state in self.mirror_store.all_today(date_str):
-            umo = str(state.get("umo") or "")
-            if not umo:
-                continue
-            if not mirror_logic.auto_rest_due(state, now, hours, guard):
-                continue
-            async with self._mirror_lock:
-                state = mirror_logic.ensure_state(
-                    state,
-                    umo,
-                    date_str,
-                    str(self.config.get("mirror_name") or "沈星回"),
-                    life,
-                )
-                mirror_logic.append_auto_rest(state, life, now, decay)
-                self.mirror_store.save(umo, date_str, state)
-            logger.info(
-                f"[Xavier_care] 身体镜像静息补点：{state['current'].get('hr')} bpm"
-            )
-
-    async def _mirror_loop(self) -> None:
-        try:
-            await asyncio.sleep(20)
-            while True:
-                try:
-                    await self._mirror_tick()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("[Xavier_care] 身体镜像静息补点失败")
-                await asyncio.sleep(600)
-        except asyncio.CancelledError:
-            pass
-
-    async def _mirror_api_snapshot(self) -> dict:
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        decay = int(self.config.get("mirror_decay_minutes", 25) or 25)
-        life = await asyncio.to_thread(mirror_life.build_snapshot, self._data_dir, now)
-
-        if time.time() - self._mirror_last_tick >= 60:
-            self._mirror_last_tick = time.time()
-            try:
-                await self._mirror_tick()
-            except Exception:
-                logger.exception("[Xavier_care] 打开页面时补静息点失败")
-
-        target = self._mirror_default_umo()
-        if target:
-            state = self.mirror_store.load(target, date_str)
-        else:
-            state = self.mirror_store.latest_today(date_str)
-
-        fallback = self._mirror_last_error or "正在同步"
-        if not state:
-            try:
-                if not self.context.get_using_provider(target or None):
-                    fallback = "未配置生成模型"
-            except Exception:
-                pass
-        return mirror_logic.public_snapshot(state, life, now, decay, fallback)
 
     @filter.on_llm_request()
     async def on_llm_request(
@@ -506,7 +151,7 @@ class HealthBridge(Star):
             return
         if not event.is_private_chat():
             return
-        if not self._mirror_resolve_umo(event):
+        if not self._in_care_session(event):
             # 只在固定会话里关心，别的会话一句话都不插。
             return
         if self._is_injected_event(event):
@@ -518,6 +163,8 @@ class HealthBridge(Star):
                 text, used = self.chat_care.render(
                     alerts=self._chat_alerts(),
                     period=self._period_snapshot(),
+                    health=self._today_health(),
+                    suppress_activity=self._activity_declined(event),
                 )
                 if text:
                     req.system_prompt = (req.system_prompt or "") + "\n\n" + text
@@ -527,45 +174,6 @@ class HealthBridge(Star):
                     )
             except Exception:
                 logger.exception("[Xavier_care] 注入聊天内关怀失败（不影响本轮回复）")
-        try:
-            await self._inject_mirror_prompt(event, req)
-        except Exception:
-            logger.exception("[Xavier_care] 注入身体镜像规则失败（不影响本轮回复）")
-
-    async def _inject_mirror_prompt(
-        self, event: AstrMessageEvent, req: ProviderRequest
-    ) -> None:
-        """把「回复末尾顺手报心率」的隐藏规则塞进本轮系统提示。"""
-        if not bool(self.config.get("mirror_enabled", True)):
-            return
-        if not event.is_private_chat() or self._is_injected_event(event):
-            return
-        umo = self._mirror_resolve_umo(event)
-        if not umo:
-            return
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        decay = int(self.config.get("mirror_decay_minutes", 25) or 25)
-        life = await asyncio.to_thread(
-            mirror_life.build_snapshot, self._data_dir, now
-        )
-        state = mirror_logic.ensure_state(
-            self.mirror_store.load(umo, date_str),
-            umo,
-            date_str,
-            str(self.config.get("mirror_name") or "沈星回"),
-            life,
-        )
-        cooldown = int(self.config.get("mirror_chat_cooldown_minutes", 20) or 20)
-        if not mirror_logic.chat_prompt_due(state, now, cooldown):
-            return
-        req.system_prompt = (req.system_prompt or "") + "\n\n" + mirror_logic.build_inline_prompt(
-            str(self.config.get("mirror_name") or "沈星回"),
-            state,
-            life,
-            now,
-            decay,
-        )
 
     async def _is_session_enabled(self, event: AstrMessageEvent) -> bool:
         """会话级插件被禁用时，钩子必须完全不执行。
@@ -584,6 +192,11 @@ class HealthBridge(Star):
             # 判断不出来按启用处理：宁可多关心一句，也不要静默失效
             return True
 
+    def _in_care_session(self, event: AstrMessageEvent) -> bool:
+        """只在固定会话里做关怀注入，别的会话一句话都不插。"""
+        target = str(self.config.get("care_target_umo") or "").strip() or DEFAULT_TARGET_UMO
+        return event.unified_msg_origin == target
+
     def _chat_alerts(self) -> list:
         """给聊天注入用的异常列表，带 60 秒缓存。
 
@@ -601,6 +214,37 @@ class HealthBridge(Star):
             alerts = []
         self._chat_scan_cache = (now, alerts)
         return alerts
+
+    # 她这么说话时，先接住她的状态，别再提「起来动一动」。
+    _ACTIVITY_HOLD_WORDS: tuple[str, ...] = (
+        "不舒服", "难受", "疼", "痛", "累", "困", "想睡", "没力气", "没精神",
+        "生病", "发烧", "感冒", "头晕", "头痛", "加班", "忙", "不想动", "懒得",
+        "烦", "哭", "请假", "别管我", "休息",
+    )
+
+    def _activity_declined(self, event: AstrMessageEvent) -> bool:
+        """她这一轮在说不舒服 / 累 / 忙 → 活动备忘压掉，别像在催她运动。"""
+        try:
+            text = event.get_message_str() or ""
+        except Exception:
+            text = ""
+        if not text:
+            return False
+        return any(w in text for w in self._ACTIVITY_HOLD_WORDS)
+
+    def _today_health(self) -> dict | None:
+        """当天数据快照（60 秒缓存），给活动备忘用。读不到就返回 None。"""
+        now = time.time()
+        ts, cached = self._health_cache
+        if ts and (now - ts) < 60:
+            return cached
+        try:
+            data = health_logic.load_latest(self._data_dir)
+        except Exception:
+            logger.exception("[Xavier_care] 读当天数据失败，本轮跳过活动备忘")
+            data = None
+        self._health_cache = (now, data)
+        return data
 
     def _period_snapshot(self) -> dict:
         """经期状态快照，供语境行使用。失败就返回空字典（跳过语境行）。"""
@@ -667,10 +311,10 @@ class HealthBridge(Star):
                 "[Xavier_care] push_target_umo 不是私聊会话，已忽略；"
                 "主动关怀只会发到私聊"
             )
-        # 没单独配推送目标就跟着镜像走，避免关怀漏到别的会话。
-        mirror_target = self._mirror_default_umo()
-        if mirror_target and self._is_private_umo(mirror_target):
-            return mirror_target
+        # 没单独配推送目标就跟着固定会话走，避免关怀漏到别的会话。
+        target = str(self.config.get("care_target_umo") or "").strip() or DEFAULT_TARGET_UMO
+        if target and self._is_private_umo(target):
+            return target
         return ""
 
     def _migrate_legacy_data_dir(self) -> None:
@@ -709,11 +353,11 @@ class HealthBridge(Star):
         except OSError:
             logger.exception("[Xavier_care] 创建数据目录失败")
         self._run_cleanup()
-        try:
-            self.mirror_store.prune()
-        except Exception:
-            logger.exception("[Xavier_care] 清理身体镜像旧数据失败")
         await self._start_server()
+
+        # 后台探测公网 IP，供 /health setup 展示对外地址（不阻塞加载）
+        if not str(self.config.get("public_host") or "").strip():
+            self._kick_public_ip_detect()
 
         # 启动主动关怀轮询（用运行时开关判断，/health on 也能补起）
         if self._monitor_runtime_enabled:
@@ -722,10 +366,6 @@ class HealthBridge(Star):
                 f"[Xavier_care] 主动关怀已启动，间隔 "
                 f"{int(self.config.get('check_interval', 900))}s"
             )
-
-        if bool(self.config.get("mirror_enabled", True)):
-            self._mirror_task = asyncio.create_task(self._mirror_loop())
-            logger.info("[Xavier_care] 身体镜像已启动（每 10 分钟检查，满 2 小时补静息点）")
 
     async def terminate(self) -> None:
         """插件停用/重载时调用：关掉监听、取消 monitor，释放端口。"""
@@ -738,15 +378,9 @@ class HealthBridge(Star):
             except Exception:
                 logger.exception("[Xavier_care] 停止 monitor 时出错")
             self._monitor_task = None
-        if self._mirror_task:
-            self._mirror_task.cancel()
-            try:
-                await self._mirror_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("[Xavier_care] 停止身体镜像定时器时出错")
-            self._mirror_task = None
+        if self._public_ip_task:
+            self._public_ip_task.cancel()
+            self._public_ip_task = None
         await self._stop_server()
 
     def _ensure_auth_token(self) -> None:
@@ -800,10 +434,6 @@ class HealthBridge(Star):
                 app.router.add_get("/health/api/period/month", self._handle_api_period_month)
                 app.router.add_post("/health/api/period/mark", self._handle_api_period_mark)
                 app.router.add_post("/health/api/period/unmark", self._handle_api_period_unmark)
-                app.router.add_get("/health/api/milktea/month", self._handle_api_milktea_month)
-                app.router.add_get("/health/api/milktea/day", self._handle_api_milktea_day)
-                app.router.add_post("/health/api/milktea/add", self._handle_api_milktea_add)
-                app.router.add_post("/health/api/milktea/delete", self._handle_api_milktea_delete)
                 app.router.add_get("/health/assets/{name}", self._handle_asset)
 
                 runner = web.AppRunner(app)
@@ -896,8 +526,6 @@ class HealthBridge(Star):
                 return web.json_response({"ok": False, "error": "no usable data"}, status=400)
 
             self._run_cleanup()
-            # 数据共振：只取本次最新一天，后台跑，不阻塞手机上报。
-            self._mirror_schedule_data_resonance(records[-1])
             logger.info(
                 f"[Xavier_care] 已接收并存储 {len(saved_days)} 天数据：{', '.join(saved_days)}"
             )
@@ -1162,6 +790,8 @@ class HealthBridge(Star):
                 f"1. 语气自然、口语化，像情侣日常发消息，严禁像机器人客服或系统报告；"
                 f"2. 沈星回的性格特质是安静、体贴入微、会不动声色地管着她、顺着她，"
                 f"例如叮嘱别贪凉碰冰的、把冷饮晾到常温、走路累了快躺下歇着、按时吃饭；"
+                f"2.1 提到月经就直接说月经，不用「那个」「那几天」含糊过去，这不是羞于开口的事；"
+                f"但也别生硬科普，语气还是日常关心；"
                 f"3. 绝对不要复述系统指令或生硬念数据；"
                 f"4. 如果她正在聊别的事情，顺着她的话题接，不要另起炉灶；"
                 f"5. 同一件事不要重复叮嘱，也不要与你最近一条消息里的说法相矛盾。"
@@ -1243,11 +873,6 @@ class HealthBridge(Star):
                 data["period_status"] = health_logic.compute_period_status(self._data_dir)
             except Exception:
                 logger.exception("[Xavier_care] 推算经期状态失败（不影响其余数据）")
-            try:
-                data["mirror"] = await self._mirror_api_snapshot()
-            except Exception:
-                logger.exception("[Xavier_care] 读取身体镜像失败（不影响其余数据）")
-                data["mirror"] = {"available": False, "status": "读取失败", "points": []}
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             return web.json_response(
                 {"ok": True, "data": data, "server_time": now_str},
@@ -1379,65 +1004,6 @@ class HealthBridge(Star):
 
         return web.json_response({"ok": True, "date": date_str, "removed": True})
 
-    # -- 奶茶记录 ----------------------------------------------------------
-
-    async def _handle_api_milktea_month(self, request: web.Request) -> web.Response:
-        """某月每天喝了几杯（只返回有记录的日期）。"""
-        ym = (request.query.get("ym") or datetime.now().strftime("%Y-%m")).strip()
-        try:
-            summary = milktea.month_summary(self._data_dir, ym)
-        except Exception:
-            logger.exception("[Xavier_care] 读取奶茶月度数据失败")
-            return web.json_response({"ok": False, "error": "internal error"}, status=500)
-        return web.json_response({"ok": True, "ym": ym, **summary})
-
-    async def _handle_api_milktea_day(self, request: web.Request) -> web.Response:
-        """某天的奶茶明细。"""
-        date_str = (request.query.get("date") or "").strip()
-        if not health_logic.is_valid_date(date_str):
-            return web.json_response({"ok": False, "error": "bad date"}, status=400)
-        items = milktea.load_day(self._data_dir, date_str)
-        return web.json_response({"ok": True, "date": date_str, "items": items})
-
-    async def _handle_api_milktea_add(self, request: web.Request) -> web.Response:
-        """页面补记一条奶茶。"""
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"ok": False, "error": "bad json"}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "bad json"}, status=400)
-
-        date_str = str(body.get("date") or "").strip()
-        if not health_logic.is_valid_date(date_str):
-            return web.json_response({"ok": False, "error": "bad date"}, status=400)
-        if milktea.is_future(date_str):
-            return web.json_response({"ok": False, "error": "future date"}, status=400)
-
-        entry = milktea.add_entry(self._data_dir, date_str, body, source=milktea.SOURCE_MANUAL)
-        if entry is None:
-            return web.json_response({"ok": False, "error": "rejected"}, status=400)
-        logger.info(
-            f"[Xavier_care] 补记奶茶 {date_str}: {entry.get('brand')}{entry.get('name')}"
-        )
-        return web.json_response({"ok": True, "date": date_str, "item": entry})
-
-    async def _handle_api_milktea_delete(self, request: web.Request) -> web.Response:
-        """删掉某天的一条奶茶记录。"""
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response({"ok": False, "error": "bad json"}, status=400)
-        if not isinstance(body, dict):
-            return web.json_response({"ok": False, "error": "bad json"}, status=400)
-
-        date_str = str(body.get("date") or "").strip()
-        if not health_logic.is_valid_date(date_str):
-            return web.json_response({"ok": False, "error": "bad date"}, status=400)
-        if not milktea.delete_entry(self._data_dir, date_str, body.get("id")):
-            return web.json_response({"ok": False, "error": "not found"}, status=404)
-        return web.json_response({"ok": True, "date": date_str})
-
     async def _handle_asset(self, request: web.Request) -> web.Response:
         """返回插件 assets/ 目录下的静态图片。防路径穿越。"""
         from urllib.parse import unquote
@@ -1472,94 +1038,6 @@ class HealthBridge(Star):
 
     # -- 指令入口 ----------------------------------------------------------
 
-    # -- 奶茶工具 ----------------------------------------------------------
-
-    @filter.llm_tool(name="record_milktea")
-    async def record_milktea(
-        self,
-        event: AstrMessageEvent,
-        brand: str = "",
-        name: str = "",
-        sugar: str = "",
-        ice: str = "",
-        toppings: str = "",
-        rating: int = 0,
-        note: str = "",
-        date: str = "",
-    ) -> str:
-        """记下她今天喝了什么奶茶。她自己说喝了奶茶、晒奶茶、或提到新尝试的店时调用。
-
-        她没提到的字段一律留空，不要替她编——尤其是评分，她没打分就传 0。
-        note 要照抄她的原话，不要改写她的语气。
-
-        Args:
-            brand(string): 品牌或店名，如「霸王茶姬」。
-            name(string): 饮品名，如「伯牙绝弦」。
-            sugar(string): 甜度原话，如「三分糖」「无糖」；不知道留空。
-            ice(string): 冰量，如「少冰」「去冰」；不知道留空。
-            toppings(string): 加料，多种用「、」隔开，如「珍珠、奶盖」。
-            rating(int): 她给这杯的评分 1-5；她没打分就传 0。
-            note(string): 她的点评原话。
-            date(string): 日期 YYYY-MM-DD，默认今天。
-        """
-        try:
-            if not brand and not name:
-                return "没听清是哪一杯，等她说清楚再记。"
-            target = (date or "").strip() or datetime.now().strftime("%Y-%m-%d")
-            if not health_logic.is_valid_date(target):
-                return "日期格式不对，需要 YYYY-MM-DD。"
-            if milktea.is_future(target):
-                return "这个日期还没到，先记到今天吧。"
-
-            entry = milktea.add_entry(
-                self._data_dir,
-                target,
-                {
-                    "brand": brand,
-                    "name": name,
-                    "sugar_text": sugar,
-                    "ice": ice,
-                    "toppings": toppings,
-                    "rating": rating or None,
-                    "note": note,
-                },
-                source=milktea.SOURCE_CHAT,
-            )
-            if entry is None:
-                return "这条没记下：至少要有品牌或饮品名。"
-            logger.info(
-                f"[Xavier_care] 记录奶茶 {target}: {entry.get('brand')}{entry.get('name')}"
-            )
-            head = "".join(x for x in (entry.get("brand"), entry.get("name")) if x)
-            return f"已记下：{target} {head}。"
-        except Exception:
-            logger.exception("[Xavier_care] 记录奶茶失败")
-            return "记录奶茶时出错了。"
-
-    @filter.llm_tool(name="query_milktea")
-    async def query_milktea(self, event: AstrMessageEvent, days: int = 7, ym: str = "") -> str:
-        """查她的奶茶记录。聊到口味偏好、要不要点奶茶、或者她想回顾时调用。
-
-        Args:
-            days(int): 回顾最近多少天，默认 7，最多 90。
-            ym(string): 指定月份 YYYY-MM；填了就按月汇总，此时忽略 days。
-        """
-        try:
-            if ym and ym.strip():
-                month = ym.strip()
-                s = milktea.month_summary(self._data_dir, month)
-                if not s["total"]:
-                    return f"{month} 没有奶茶记录。"
-                detail = "\n".join(
-                    milktea.describe_day(d, milktea.load_day(self._data_dir, d))
-                    for d in sorted(s["days"])
-                )
-                return f"{month} 共 {s['total']} 杯，最常喝：{s['favorite'] or '—'}\n{detail}"
-            return milktea.describe_recent(self._data_dir, days)
-        except Exception:
-            logger.exception("[Xavier_care] 查询奶茶记录失败")
-            return "查奶茶记录时出错了。"
-
     @filter.command("health")
     async def cmd_health(self, event: AstrMessageEvent, action: str = ""):
         """/health [on|off|test|setup|base|log|mark|end|chat] 健康插件总入口。
@@ -1593,7 +1071,7 @@ class HealthBridge(Star):
                 return
 
             if act in ("setup", "connect", "配置", "连接"):
-                yield event.plain_result(self._render_setup_card())
+                yield event.plain_result(await self._render_setup_card())
                 return
 
             if act in ("base", "baseline"):
@@ -1659,7 +1137,79 @@ class HealthBridge(Star):
             except Exception:
                 pass
 
-    def _render_setup_card(self) -> str:
+    # 公网 IP 探测源，按顺序尝试；结果只用于展示，取不到不报错。
+    _PUBLIC_IP_SOURCES = ("https://api.ipify.org", "https://ifconfig.me/ip")
+    _PUBLIC_IP_TTL = 600
+
+    async def _detect_public_ip(self, force: bool = False) -> str:
+        """探测本机出口公网 IP，带 10 分钟内存缓存；失败返回空串。"""
+        now = time.time()
+        if not force and self._public_ip and now - self._public_ip_ts < self._PUBLIC_IP_TTL:
+            return self._public_ip
+
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                for url in self._PUBLIC_IP_SOURCES:
+                    try:
+                        async with sess.get(url) as resp:
+                            if resp.status != 200:
+                                continue
+                            text = (await resp.text()).strip()
+                            ip = text.split()[0] if text else ""
+                            if ip and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", ip):
+                                self._public_ip = ip
+                                self._public_ip_ts = now
+                                logger.info(f"[Xavier_care] 已探测到公网 IP：{ip}")
+                                return ip
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        continue
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[Xavier_care] 探测公网 IP 时出错")
+        self._public_ip = ""
+        self._public_ip_ts = now
+        logger.info("[Xavier_care] 没探测到公网 IP，/health setup 将回退局域网地址")
+        return ""
+
+    def _kick_public_ip_detect(self) -> None:
+        """在后台跑一次公网 IP 探测，已有任务在跑就不重复起。"""
+        if self._public_ip_task and not self._public_ip_task.done():
+            return
+        try:
+            self._public_ip_task = asyncio.create_task(self._detect_public_ip(force=True))
+        except RuntimeError:
+            self._public_ip_task = None
+
+    def _join_base(self, host: str) -> str:
+        """把 public_host 拼成 base：缺协议补 http://，缺端口补 listen_port。"""
+        h = host.strip().rstrip("/")
+        if not h:
+            return ""
+        if not h.lower().startswith(("http://", "https://")):
+            h = "http://" + h
+        netloc = h.split("://", 1)[1].split("/", 1)[0]
+        if netloc.startswith("["):
+            has_port = "]:" in netloc
+        else:
+            has_port = netloc.count(":") == 1
+        if not has_port and self._listen_port:
+            h = f"{h}:{self._listen_port}"
+        return h
+
+    def _public_base(self) -> str:
+        """对外 base：配置 public_host 优先，其次探测到的公网 IP；都没有返回空串。"""
+        host = str(self.config.get("public_host") or "").strip()
+        if host:
+            return self._join_base(host)
+        if self._public_ip and self._listen_port:
+            return f"http://{self._public_ip}:{self._listen_port}"
+        return ""
+
+    async def _render_setup_card(self) -> str:
         """给手机上报端看的一张「照着填」卡片。"""
         token = str(self.config.get("auth_token") or "").strip()
         if not token:
@@ -1673,17 +1223,32 @@ class HealthBridge(Star):
             )
 
         ip = self._local_ip()
-        base = f"http://{ip}:{self._listen_port}"
+        local_base = f"http://{ip}:{self._listen_port}"
+        public_base = self._public_base()
+        if not public_base:
+            # 只读缓存，不在这里等网络；顺手补一次后台探测，下次就有
+            self._kick_public_ip_detect()
+        card_base = public_base or local_base
+
         lines = [
             "[手机连接信息]",
-            f"上报地址：{base}{ENDPOINT_PATH}",
-            f"密钥：{token}",
-            f"看板：{base}/health/dashboard",
-            "",
-            "手机和电脑要连同一个 Wi-Fi。",
-            "把地址和密钥填进手机端一次就行。",
-            "只会发私聊，不会发到群里。",
+            f"上报地址：{card_base}{ENDPOINT_PATH}",
         ]
+        if public_base:
+            lines.append(f"局域网地址：{local_base}{ENDPOINT_PATH}")
+        lines += [
+            f"密钥：{token}",
+            f"看板：{card_base}/health/dashboard",
+            "",
+        ]
+        if public_base:
+            lines.append("外网访问需路由器把端口映射到本机，并在防火墙放行。")
+        else:
+            lines.append("手机和电脑要连同一个 Wi-Fi。")
+        lines.append("把地址和密钥填进手机端一次就行。")
+        lines.append("只会发私聊，不会发到群里。")
+        if not public_base:
+            lines.append("没探测到公网 IP。若要从外网访问，请在插件配置 public_host 里填域名或公网 IP。")
         if ip in ("127.0.0.1", "0.0.0.0"):
             lines.append("注意：没拿到局域网 IP，手机若不在同一台机器上，请把 127.0.0.1 换成电脑的局域网 IP。")
         return chr(10).join(lines)

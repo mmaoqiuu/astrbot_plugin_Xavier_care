@@ -20,7 +20,73 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # 分组 -> 该组包含的键。顺序同时决定配置面板里的字段顺序。
+# 面板只有三块：日常关怀 / 连接与会话 / 高级阈值（收起来）。
 GROUP_FIELDS: dict[str, tuple[str, ...]] = {
+    "care": (
+        "monitor_enabled",
+        "daily_push_limit",
+        "min_push_interval_minutes",
+        "care_in_chat_enabled",
+        "activity_guide_enabled",
+        "quiet_hours_start",
+        "quiet_hours_end",
+        "dialog_guard_minutes",
+    ),
+    "conn": (
+        "listen_port",
+        "public_host",
+        "auth_token",
+        "push_target_umo",
+        "care_target_umo",
+        "retention_days",
+        "care_llm_provider_id",
+        "care_llm_fallback_enabled",
+    ),
+    "advanced": (
+        "check_interval",
+        "fallback_care",
+        "care_guard_enabled",
+        "group_cooldown_hours_sleep",
+        "group_cooldown_hours_fatigue",
+        "group_cooldown_hours_night",
+        "group_cooldown_hours_period",
+        "group_cooldown_hours_forecast",
+        "group_cooldown_hours_hr",
+        "baseline_days",
+        "rule_resting_hr_high",
+        "resting_hr_z",
+        "rule_sleep_low",
+        "sleep_short_min",
+        "rule_hrv_low",
+        "hrv_z",
+        "rule_spo2_low",
+        "spo2_threshold",
+        "hr_spike_enabled",
+        "rule_late_night",
+        "late_night_bedtime_min",
+        "rule_late_night_realtime",
+        "late_night_start_time",
+        "late_night_end_time",
+        "late_night_hr_ratio",
+        "rule_period_started",
+        "period_daily_care",
+        "period_daily_step_threshold",
+        "rule_period_soon",
+        "period_soon_days",
+        "period_soon_max_stale_days",
+        "chat_hint_max_items",
+        "chat_hint_ttl_hours",
+        "chat_hint_dedup_push",
+        "activity_low_max_steps",
+        "activity_slight_max_steps",
+        "activity_high_min_steps",
+        "activity_skip_before_hour",
+        "care_log_enabled",
+    ),
+}
+
+# v3 及以前的分组结构，只用于把旧值搬进新分组。
+LEGACY_GROUPS: dict[str, tuple[str, ...]] = {
     "basic": (
         "monitor_enabled",
         "care_in_chat_enabled",
@@ -31,6 +97,7 @@ GROUP_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "receive": (
         "listen_port",
+        "public_host",
         "auth_token",
         "push_target_umo",
         "retention_days",
@@ -75,21 +142,17 @@ GROUP_FIELDS: dict[str, tuple[str, ...]] = {
         "chat_hint_max_items",
         "chat_hint_ttl_hours",
         "chat_hint_dedup_push",
+        "activity_guide_enabled",
+        "activity_low_max_steps",
+        "activity_slight_max_steps",
+        "activity_high_min_steps",
+        "activity_skip_before_hour",
     ),
-    "mirror": (
-        "mirror_enabled",
-        "mirror_name",
-        "mirror_target_umo",
-        "mirror_decay_minutes",
-        "mirror_emotion_gap_minutes",
-        "mirror_daily_emotion_points",
-        "mirror_chat_cooldown_minutes",
-        "mirror_auto_rest_hours",
-        "mirror_auto_rest_recent_guard_minutes",
-        "mirror_data_resonance_enabled",
-        "mirror_data_whisper_enabled",
-        "mirror_data_debounce_minutes",
-        "mirror_data_whisper_cooldown_minutes",
+    # 旧版 mirror 分组已废弃，只认其中的会话键做迁移。
+    "mirror": ("mirror_target_umo",),
+    "llm": (
+        "care_llm_provider_id",
+        "care_llm_fallback_enabled",
     ),
     "misc": ("care_log_enabled",),
 }
@@ -100,8 +163,19 @@ KEY_TO_PATH: dict[str, tuple[str, str]] = {
     for key in keys
 }
 
+# 旧键 -> 「旧分组, 键」；旧分组名已经不在 schema 里，只用于迁移。
+LEGACY_PATH: dict[str, tuple[str, str]] = {
+    key: (group, key)
+    for group, keys in LEGACY_GROUPS.items()
+    for key in keys
+}
+
+# schema 里保留的隐藏兼容区：旧版平铺键全部搬进了这个分组。
+LEGACY_GROUP_SECTION = "legacy_compat"
+
 # 旧键名 -> 新键名。只用于兼容读取和一次性迁移。
 ALIASES: dict[str, str] = {
+    "mirror_target_umo": "care_target_umo",
     "quiet_start": "quiet_hours_start",
     "quiet_end": "quiet_hours_end",
     "rule_period_daily": "period_daily_care",
@@ -112,6 +186,11 @@ ALIASES: dict[str, str] = {
 DEFAULTS: dict[str, Any] = {
     "monitor_enabled": True,
     "care_in_chat_enabled": True,
+    "activity_guide_enabled": True,
+    "activity_low_max_steps": 500,
+    "activity_slight_max_steps": 3000,
+    "activity_high_min_steps": 6000,
+    "activity_skip_before_hour": 12,
     "check_interval": 900,
     "quiet_hours_start": 23,
     "quiet_hours_end": 7,
@@ -155,27 +234,17 @@ DEFAULTS: dict[str, Any] = {
     "chat_hint_max_items": 2,
     "chat_hint_ttl_hours": 6.0,
     "chat_hint_dedup_push": True,
-    "mirror_enabled": True,
-    "mirror_name": "沈星回",
-    "mirror_target_umo": "sxh:FriendMessage:3800806724",
-    "mirror_decay_minutes": 25,
-    "mirror_emotion_gap_minutes": 5,
-    "mirror_daily_emotion_points": 20,
-    "mirror_chat_cooldown_minutes": 20,
-    "mirror_auto_rest_hours": 2,
-    "mirror_auto_rest_recent_guard_minutes": 30,
-    "mirror_data_resonance_enabled": True,
-    "mirror_data_whisper_enabled": False,
-    "mirror_data_debounce_minutes": 15,
-    "mirror_data_whisper_cooldown_minutes": 40,
+    "care_target_umo": "",
     "care_log_enabled": True,
+    "care_llm_provider_id": "",
+    "care_llm_fallback_enabled": True,
     # 旧别名默认值
     "quiet_start": 23,
     "quiet_end": 7,
     "rule_period_daily": True,
 }
 
-CONFIG_VERSION = "2"
+CONFIG_VERSION = "5"
 
 
 def _nested_default(key: str) -> Any:
@@ -196,13 +265,25 @@ def _backup_config(raw: Any) -> None:
         logger.warning("[Xavier_care] 配置备份失败，继续迁移", exc_info=True)
 
 
+def _legacy_sources(raw: Any, key: str) -> list[Any]:
+    """按优先级收集旧位置的候选值：旧分组 > 隐藏兼容区 > 顶层平铺。"""
+    values: list[Any] = []
+    old_group = LEGACY_PATH.get(key)
+    if old_group:
+        section = raw.get(old_group[0])
+        if isinstance(section, dict) and key in section:
+            values.append(section[key])
+    compat = raw.get(LEGACY_GROUP_SECTION)
+    if isinstance(compat, dict) and key in compat:
+        values.append(compat[key])
+    if key in raw:
+        values.append(raw[key])
+    return values
+
+
 def _copy_legacy_values(raw: Any) -> None:
     for legacy_key, target_key in {**{k: k for k in KEY_TO_PATH}, **ALIASES}.items():
-        if legacy_key not in raw:
-            continue
-        value = raw.get(legacy_key)
-        if value is None or value == DEFAULTS.get(legacy_key):
-            continue
+        candidates = _legacy_sources(raw, legacy_key)
 
         group, subkey = KEY_TO_PATH.get(target_key, ("", ""))
         if not group:
@@ -215,7 +296,27 @@ def _copy_legacy_values(raw: Any) -> None:
         # 新分组里已经是非默认值，说明用户已经改过，优先保留新值。
         if subkey in section and section[subkey] != _nested_default(target_key):
             continue
-        section[subkey] = value
+
+        for value in candidates:
+            if value is None or value == DEFAULTS.get(legacy_key):
+                continue
+            section[subkey] = value
+            break
+
+    # 镜像功能已整块删除：残留的 mirror_* 平铺键一并清掉。
+    for key in [k for k in list(raw.keys()) if str(k).startswith("mirror_")]:
+        try:
+            del raw[key]
+        except Exception:
+            logger.warning("[Xavier_care] 删除旧配置项 %s 失败", key)
+
+    # 旧分组整体搬完后从配置里摘掉，避免留下看不见的死字段。
+    for old_group in LEGACY_GROUPS:
+        if old_group in raw:
+            try:
+                del raw[old_group]
+            except Exception:
+                logger.warning("[Xavier_care] 删除旧配置分组 %s 失败", old_group)
 
 
 def migrate_and_wrap(raw: Any) -> "GroupedConfig":
@@ -251,6 +352,9 @@ class GroupedConfig:
             section = self._raw.get(group)
             if isinstance(section, dict) and subkey in section:
                 return section[subkey], True
+        compat = self._raw.get(LEGACY_GROUP_SECTION)
+        if isinstance(compat, dict) and target in compat:
+            return compat[target], True
         if target in self._raw:
             return self._raw[target], True
         if key in self._raw:
