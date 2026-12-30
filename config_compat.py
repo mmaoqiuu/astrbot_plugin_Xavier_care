@@ -23,14 +23,16 @@ logger = logging.getLogger(__name__)
 # 面板只有三块：日常关怀 / 连接与会话 / 高级阈值（收起来）。
 GROUP_FIELDS: dict[str, tuple[str, ...]] = {
     "care": (
+        "perceptkit_enabled",
+        "perceptkit_shadow_mode",
         "monitor_enabled",
         "daily_push_limit",
-        "min_push_interval_minutes",
-        "care_in_chat_enabled",
-        "activity_guide_enabled",
         "quiet_hours_start",
         "quiet_hours_end",
+        "care_in_chat_enabled",
+        "min_push_interval_minutes",
         "dialog_guard_minutes",
+        "activity_guide_enabled",
     ),
     "conn": (
         "listen_port",
@@ -179,6 +181,9 @@ ALIASES: dict[str, str] = {
     "quiet_start": "quiet_hours_start",
     "quiet_end": "quiet_hours_end",
     "rule_period_daily": "period_daily_care",
+    # v6：感知链开关改名
+    "percept_enabled": "perceptkit_enabled",
+    "percept_dry_run": "perceptkit_shadow_mode",
 }
 
 # 旧版默认值。迁移时只复制「和默认值不同」的项，避免把旧默认值覆盖到
@@ -238,13 +243,16 @@ DEFAULTS: dict[str, Any] = {
     "care_log_enabled": True,
     "care_llm_provider_id": "",
     "care_llm_fallback_enabled": True,
+    # v6 感知链开关
+    "perceptkit_enabled": True,
+    "perceptkit_shadow_mode": True,
     # 旧别名默认值
     "quiet_start": 23,
     "quiet_end": 7,
     "rule_period_daily": True,
 }
 
-CONFIG_VERSION = "5"
+CONFIG_VERSION = "6"
 
 
 def _nested_default(key: str) -> Any:
@@ -289,6 +297,11 @@ def _copy_legacy_values(raw: Any) -> None:
         if not group:
             continue
         section = raw.get(group)
+
+        # v6：改名项旧值可能仍留在同一个新分组里（例如旧 schema 的 care.percept_enabled），
+        # 优先把它搬到新键，再删掉旧键。
+        if legacy_key != target_key and isinstance(section, dict) and legacy_key in section:
+            candidates.insert(0, section[legacy_key])
         if not isinstance(section, dict):
             section = {}
             raw[group] = section
@@ -302,6 +315,10 @@ def _copy_legacy_values(raw: Any) -> None:
                 continue
             section[subkey] = value
             break
+
+        # 搬完就把旧键从现分组里清掉，避免残留在面板看不到的地方。
+        if legacy_key != target_key:
+            section.pop(legacy_key, None)
 
     # 镜像功能已整块删除：残留的 mirror_* 平铺键一并清掉。
     for key in [k for k in list(raw.keys()) if str(k).startswith("mirror_")]:

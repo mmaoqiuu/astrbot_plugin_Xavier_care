@@ -1,3 +1,17 @@
+## v2.9.0
+* 配置面板瘦身：57 项收成 3 组 14 项，其余 43 项改为隐藏（键名、默认值、逻辑均不变，隐藏项照常生效）
+* 感知链两个开关改名统一：percept_enabled → perceptkit_enabled、percept_dry_run → perceptkit_shadow_mode，旧值自动迁移
+* 两个开关上移到「日常关怀」最上面两项，随手可关
+* 影子模式（原试运行）默认开：只写 percept_shadow.jsonl 对账，不发消息；确认数据正常后再关
+* 修复：这两个开关此前只在 schema 里、没进 config_compat.GROUP_FIELDS，导致代码读不到值、开关实际失效；现已纳入并升配置版本到 6
+
+## v2.8.0
+* 新增「感知链」：接入 perceptkit，把每天的健康数据（睡眠/心率/血氧）变成可识别的身体信号
+* 信号触发时走原有主动关怀通道（同一固定会话、同一个人格链路），不改任何旧逻辑
+* 新增两个开关（care 组最上面）：启用感知链、感知链试运行（默认开，只记录不发送）
+* 试运行记录写本地 percept_dry_run.jsonl；关掉开关即完全回到 v2.7.0 行为
+* 没装 perceptkit 时自动跳过，不影响上报、读取、日常关怀
+
 ## v2.7.0
 * 移除「奶茶账本」整套功能：记录/日历/补记/评分全部去掉，体重页只剩体重曲线
 * 删掉 record_milktea、query_milktea 两个 LLM 工具和 4 个 /health/api/milktea/* 接口

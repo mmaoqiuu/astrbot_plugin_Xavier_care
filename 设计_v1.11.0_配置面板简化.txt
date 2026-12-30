@@ -1,0 +1,64 @@
+设计文档 v1.11.0 —— 配置面板简化
+插件：astrbot_plugin_Xavier_care
+日期：2026-12-11
+（本文只描述改法，写完等你回复"可以"再动代码）
+
+一、问题
+现在面板 5 组 57 项，一打开就是一大片滑块和数字框。
+真正每天要动的其实就 4～5 个开关，其余是算法参数、阈值、冷却时间，
+改了反而容易搞坏。
+
+二、目标
+打开配置面板第一眼只看到 14 项，分 3 组，每项一句话看懂。
+被藏起来的 43 项不删除、不失效，插件照常读取旧值；只是不在面板上显示。
+
+三、面板最终样子
+
+【一、日常关怀】5 项（平时只改这里）
+ 1. 开启主动关怀            monitor_enabled        默认开
+ 2. 每天最多主动发几条      daily_push_limit       默认 2
+ 3. 安静时段开始（几点）    quiet_hours_start      默认 23
+ 4. 安静时段结束（几点）    quiet_hours_end        默认 7
+ 5. 聊天里自然关心          care_in_chat_enabled   默认开
+
+【二、连接与会话】4 项（配一次就不用管）
+ 6. 手机上报端口            listen_port            默认 8787
+ 7. 对外 IP / 域名          public_host            选填
+ 8. 上报密钥                auth_token             留空自动生成
+ 9. 主动关怀发到哪个会话    push_target_umo        固定本会话
+
+【三、高级】5 项（不常动）
+10. 启用感知链              percept_enabled        默认开
+11. 感知链试运行（只记录不发）percept_dry_run      默认关 → 改成直接发
+12. 推送闸门总开关          care_guard_enabled     默认开
+13. 备用一句话              fallback_care          发不出去时兜底
+14. 保存关怀记录            care_log_enabled       默认开
+
+四、被收起的 43 项（invisible，仍可生效）
+care 组收起：min_push_interval_minutes、dialog_guard_minutes、activity_guide_enabled
+conn 组收起：care_target_umo、retention_days、care_llm_provider_id、care_llm_fallback_enabled
+advanced 组收起：其余 36 项（各组冷却小时数、z 阈值、血氧阈值、熬夜时间、
+经期天数、活动步数分档、聊天提示条数/静默时长等）
+
+需要调这些的时候，两种办法：
+  a) 直接跟我说"把睡眠冷却改成 12 小时"，我改配置文件；
+  b) 自己编辑 data/config/ 下本插件配置（这些键名都不变）。
+
+五、实现方式
+ - 只改 _conf_schema.json：
+   * 三个分组 description 精修成"一句话用途"
+   * 43 个 item 加 "invisible": true
+   * advanced 组改名"三、高级 · 少用", care 组 hint 更新为"平时只改这一块"
+ - 不改任何键名、不改默认值、不改 main.py 逻辑。
+ - percept_dry_run 默认值由 true 改 false（= 感知链信号直接走原关怀通道发送），
+   这是你刚才提的"应该要发主动关怀"。
+
+六、兼容与风险
+ - 旧配置文件里的值全部保留，插件读取路径不变，无需迁移。
+ - invisible 只是面板隐藏，AstrBot 原生支持，不影响配置生效。
+ - 回滚简单：删掉 invisible 字段即恢复原样。
+
+七、验收
+ - 重载插件后打开配置：只看到 3 组 14 项。
+ - 主动关怀、聊天关怀、感知链功能与现在完全一致。
+ - 明天新数据上报后，跨越阈值应能真发一条（dry_run 已关）。

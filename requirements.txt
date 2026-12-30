@@ -1,2 +1,4 @@
 # aiohttp 本就是 AstrBot 的核心依赖（>=3.11.18），这里显式列出以自说明。
 aiohttp>=3.11.18
+# perceptkit：健康信号感知链（v2.8.0 新增）。缺失时插件自动退回旧逻辑。
+perceptkit>=0.10.0

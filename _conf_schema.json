@@ -9,8 +9,22 @@
   "care": {
     "type": "object",
     "description": "一、日常关怀",
-    "hint": "平时只改这一块就够了。80% 的情况只需要动前几个开关。",
+    "hint": "平时只改这一块就够了。最上面两项是感知链开关和影子模式。",
     "items": {
+      "perceptkit_enabled": {
+        "description": "启用 perceptkit 感知链",
+        "type": "bool",
+        "default": true,
+        "hint": "睡眠 / 心率 / 血氧信号的识别链。关掉即完全回到旧版行为。",
+        "obvious_hint": true
+      },
+      "perceptkit_shadow_mode": {
+        "description": "影子模式（只对账不发送）",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开：信号照常识别、落库、写对账文件，但不发任何消息。跑几天数据没问题后再关掉。",
+        "obvious_hint": true
+      },
       "monitor_enabled": {
         "description": "开启主动关怀",
         "type": "bool",
@@ -24,25 +38,6 @@
         "default": 2,
         "hint": "觉得吵就调成 1 条，懒得管就保持 2 条。经期关怀不占额度；0 表示不限。"
       },
-      "min_push_interval_minutes": {
-        "description": "两条之间至少隔多久（分钟）",
-        "type": "int",
-        "default": 180,
-        "hint": "默认 180 分钟。调小会更频繁。"
-      },
-      "care_in_chat_enabled": {
-        "description": "聊天里自然关心",
-        "type": "bool",
-        "default": true,
-        "hint": "聊天时顺带照顾身体状态。默认开。",
-        "obvious_hint": true
-      },
-      "activity_guide_enabled": {
-        "description": "活动引导备忘",
-        "type": "bool",
-        "default": true,
-        "hint": "按当天步数在聊天里顺口提一句今天动得多或少，一天最多一次；不想动就不提。"
-      },
       "quiet_hours_start": {
         "description": "安静时段开始（几点）",
         "type": "int",
@@ -55,11 +50,33 @@
         "default": 7,
         "hint": "默认 7 点。"
       },
+      "care_in_chat_enabled": {
+        "description": "聊天里自然关心",
+        "type": "bool",
+        "default": true,
+        "hint": "聊天时顺带照顾身体状态。默认开。",
+        "obvious_hint": true
+      },
+      "min_push_interval_minutes": {
+        "description": "两条之间至少隔多久（分钟）",
+        "type": "int",
+        "default": 180,
+        "hint": "默认 180 分钟。调小会更频繁。",
+        "invisible": true
+      },
       "dialog_guard_minutes": {
         "description": "聊过天后多久不打扰（分钟）",
         "type": "int",
         "default": 5,
-        "hint": "默认 5 分钟。刚聊完就别再主动插一句。"
+        "hint": "默认 5 分钟。刚聊完就别再主动插一句。",
+        "invisible": true
+      },
+      "activity_guide_enabled": {
+        "description": "活动引导备忘",
+        "type": "bool",
+        "default": true,
+        "hint": "按当天步数在聊天里顺口提一句今天动得多或少，一天最多一次；不想动就不提。",
+        "invisible": true
       }
     }
   },
@@ -96,39 +113,43 @@
         "description": "只在哪个会话里关心",
         "type": "string",
         "default": "",
-        "hint": "留空就用默认会话。聊天内关怀只在这个会话里插一句。"
+        "hint": "留空就用默认会话。聊天内关怀只在这个会话里插一句。",
+        "invisible": true
       },
       "retention_days": {
         "description": "数据保留天数",
         "type": "int",
         "default": 180,
-        "hint": "默认 180 天。"
+        "hint": "默认 180 天。",
+        "invisible": true
       },
       "care_llm_provider_id": {
         "description": "关怀专用模型",
         "type": "string",
         "default": "",
         "hint": "留空 = 跟随主会话模型。",
-        "_special": "select_provider"
+        "_special": "select_provider",
+        "invisible": true
       },
       "care_llm_fallback_enabled": {
         "description": "模型失败时回落",
         "type": "bool",
         "default": true,
-        "hint": "专用模型报错时用默认文案兜底。"
+        "hint": "专用模型报错时用默认文案兜底。",
+        "invisible": true
       }
     }
   },
   "advanced": {
     "type": "object",
-    "description": "三、高级 · 阈值与冷却（不懂别动）",
-    "hint": "下面是判定阈值、冷却时间和数学参数，建议全部保持默认。改乱了：删掉本会话的插件配置再重载即可全部恢复默认。",
+    "description": "三、高级 · 少用",
+    "hint": "推送闸门、兜底文案、日志开关。其余阈值和冷却参数已收起，需要改时找开发者。",
     "items": {
-      "check_interval": {
-        "description": "多久检查一次（秒）",
-        "type": "int",
-        "default": 900,
-        "hint": "默认 900 秒（15 分钟）。一般不用改。"
+      "care_guard_enabled": {
+        "description": "启用推送闸门",
+        "type": "bool",
+        "default": true,
+        "hint": "按簇冷却、每日上限、最小间隔和对话互斥节流。默认开。"
       },
       "fallback_care": {
         "description": "备用一句话",
@@ -136,227 +157,263 @@
         "default": "怎么又不舒服了？过来，跟我说说。",
         "hint": "主动关怀发不出去时用这句兜底。"
       },
-      "care_guard_enabled": {
-        "description": "启用推送闸门",
-        "type": "bool",
-        "default": true,
-        "hint": "按簇冷却、每日上限、最小间隔和对话互斥节流。默认开。"
-      },
-      "group_cooldown_hours_sleep": {
-        "description": "睡眠类冷却（小时）",
-        "type": "float",
-        "default": 12.0,
-        "hint": "睡太少、熬夜共用这个冷却。"
-      },
-      "group_cooldown_hours_fatigue": {
-        "description": "疲劳类冷却（小时）",
-        "type": "float",
-        "default": 12.0,
-        "hint": "静息心率偏高、血氧低、HRV 低共用。"
-      },
-      "group_cooldown_hours_night": {
-        "description": "夜间实时冷却（小时）",
-        "type": "float",
-        "default": 2.0,
-        "hint": "深夜没睡且心率偏高的即时提醒。"
-      },
-      "group_cooldown_hours_period": {
-        "description": "经期类冷却（小时）",
-        "type": "float",
-        "default": 20.0,
-        "hint": "经期开始、经期每日关怀共用。"
-      },
-      "group_cooldown_hours_forecast": {
-        "description": "经期预测冷却（小时）",
-        "type": "float",
-        "default": 168.0,
-        "hint": "默认 7 天，避免连着几天提醒。"
-      },
-      "group_cooldown_hours_hr": {
-        "description": "心率骤升冷却（小时）",
-        "type": "float",
-        "default": 12.0,
-        "hint": "短时间心率明显起伏的提醒。"
-      },
-      "baseline_days": {
-        "description": "基线天数",
-        "type": "int",
-        "default": 7,
-        "hint": "用过去多少天算正常均值；历史不足 3 天不触发基线类规则。"
-      },
-      "rule_resting_hr_high": {
-        "description": "检测静息心率偏高",
-        "type": "bool",
-        "default": true,
-        "hint": "需要基线。默认开。"
-      },
-      "resting_hr_z": {
-        "description": "静息心率 z 阈值",
-        "type": "float",
-        "default": 2.0,
-        "hint": "越高越不敏感，默认 2.0。"
-      },
-      "rule_sleep_low": {
-        "description": "检测睡眠不足",
-        "type": "bool",
-        "default": true,
-        "hint": "需要基线。默认开。"
-      },
-      "sleep_short_min": {
-        "description": "比平时少睡多少分钟算不足",
-        "type": "int",
-        "default": 90,
-        "hint": "默认少 90 分钟。"
-      },
-      "rule_hrv_low": {
-        "description": "检测 HRV 偏低",
-        "type": "bool",
-        "default": false,
-        "hint": "需要基线。默认关，避免误报。"
-      },
-      "hrv_z": {
-        "description": "HRV z 阈值",
-        "type": "float",
-        "default": 1.5,
-        "hint": "默认 1.5，越小越敏感。"
-      },
-      "rule_spo2_low": {
-        "description": "检测血氧偏低",
-        "type": "bool",
-        "default": true,
-        "hint": "绝对阈值，不依赖基线。"
-      },
-      "spo2_threshold": {
-        "description": "血氧阈值（%）",
-        "type": "int",
-        "default": 95,
-        "hint": "低于这个值才提醒，默认 95。"
-      },
-      "hr_spike_enabled": {
-        "description": "检测心率骤升",
-        "type": "bool",
-        "default": false,
-        "hint": "默认关，避免活动时误报。"
-      },
-      "rule_late_night": {
-        "description": "检测昨晚熬夜",
-        "type": "bool",
-        "default": true,
-        "hint": "按入睡时间判断。"
-      },
-      "late_night_bedtime_min": {
-        "description": "几点后入睡算熬夜（分钟）",
-        "type": "int",
-        "default": 30,
-        "hint": "默认 00:30 后。填 30 表示 00:30。"
-      },
-      "rule_late_night_realtime": {
-        "description": "深夜实时提醒",
-        "type": "bool",
-        "default": true,
-        "hint": "她此刻还没睡且心率偏高时提醒。"
-      },
-      "late_night_start_time": {
-        "description": "深夜实时开始时间",
-        "type": "string",
-        "default": "01:00",
-        "hint": "格式 HH:MM，默认 01:00。"
-      },
-      "late_night_end_time": {
-        "description": "深夜实时结束时间",
-        "type": "string",
-        "default": "05:00",
-        "hint": "格式 HH:MM，默认 05:00。"
-      },
-      "late_night_hr_ratio": {
-        "description": "夜间心率倍率",
-        "type": "float",
-        "default": 1.15,
-        "hint": "高于静息心率的这个倍数才算偏高。"
-      },
-      "rule_period_started": {
-        "description": "经期开始提醒",
-        "type": "bool",
-        "default": true,
-        "hint": "默认开。"
-      },
-      "period_daily_care": {
-        "description": "经期每日关怀",
-        "type": "bool",
-        "default": true,
-        "hint": "经期期间每天一条；不占每日上限。"
-      },
-      "period_daily_step_threshold": {
-        "description": "经期步数阈值",
-        "type": "int",
-        "default": 7000,
-        "hint": "超过这个步数就提醒她躺下歇着。"
-      },
-      "rule_period_soon": {
-        "description": "经期临近提醒",
-        "type": "bool",
-        "default": true,
-        "hint": "默认开。"
-      },
-      "period_soon_days": {
-        "description": "提前几天提醒",
-        "type": "int",
-        "default": 2,
-        "hint": "距预测经期还剩几天内提醒。"
-      },
-      "period_soon_max_stale_days": {
-        "description": "数据陈旧上限（天）",
-        "type": "int",
-        "default": 5,
-        "hint": "数据太旧就不提醒，避免经期已到还在说快来了。"
-      },
-      "chat_hint_max_items": {
-        "description": "每轮最多提几条",
-        "type": "int",
-        "default": 2,
-        "hint": "聊天里最多顺口提几个健康要点。"
-      },
-      "chat_hint_ttl_hours": {
-        "description": "同一要点静默（小时）",
-        "type": "float",
-        "default": 6.0,
-        "hint": "同一件事几小时内不重复提。"
-      },
-      "chat_hint_dedup_push": {
-        "description": "聊天提过就不单独推",
-        "type": "bool",
-        "default": true,
-        "hint": "当天聊天里提过，就不再发主动关怀。"
-      },
-      "activity_low_max_steps": {
-        "description": "低于多少步算「没动」",
-        "type": "int",
-        "default": 500,
-        "hint": "当天步数低于此值，会提示她几乎在家待着。"
-      },
-      "activity_slight_max_steps": {
-        "description": "低于多少步算「只走一点」",
-        "type": "int",
-        "default": 3000,
-        "hint": "介于「没动」和此值之间，提示她基本没出门。"
-      },
-      "activity_high_min_steps": {
-        "description": "高于多少步算「走很多」",
-        "type": "int",
-        "default": 6000,
-        "hint": "达到此值，提示她可能一直在外面，记得歇歇。"
-      },
-      "activity_skip_before_hour": {
-        "description": "几点前不判定",
-        "type": "int",
-        "default": 12,
-        "hint": "上午步数天然少，过了这个整点才可能提活动。"
-      },
       "care_log_enabled": {
         "description": "保存关怀记录",
         "type": "bool",
         "default": true,
         "hint": "把每次主动关怀写到数据目录，方便事后查看。"
+      },
+      "check_interval": {
+        "description": "多久检查一次（秒）",
+        "type": "int",
+        "default": 900,
+        "hint": "默认 900 秒（15 分钟）。一般不用改。",
+        "invisible": true
+      },
+      "group_cooldown_hours_sleep": {
+        "description": "睡眠类冷却（小时）",
+        "type": "float",
+        "default": 12.0,
+        "hint": "睡太少、熬夜共用这个冷却。",
+        "invisible": true
+      },
+      "group_cooldown_hours_fatigue": {
+        "description": "疲劳类冷却（小时）",
+        "type": "float",
+        "default": 12.0,
+        "hint": "静息心率偏高、血氧低、HRV 低共用。",
+        "invisible": true
+      },
+      "group_cooldown_hours_night": {
+        "description": "夜间实时冷却（小时）",
+        "type": "float",
+        "default": 2.0,
+        "hint": "深夜没睡且心率偏高的即时提醒。",
+        "invisible": true
+      },
+      "group_cooldown_hours_period": {
+        "description": "经期类冷却（小时）",
+        "type": "float",
+        "default": 20.0,
+        "hint": "经期开始、经期每日关怀共用。",
+        "invisible": true
+      },
+      "group_cooldown_hours_forecast": {
+        "description": "经期预测冷却（小时）",
+        "type": "float",
+        "default": 168.0,
+        "hint": "默认 7 天，避免连着几天提醒。",
+        "invisible": true
+      },
+      "group_cooldown_hours_hr": {
+        "description": "心率骤升冷却（小时）",
+        "type": "float",
+        "default": 12.0,
+        "hint": "短时间心率明显起伏的提醒。",
+        "invisible": true
+      },
+      "baseline_days": {
+        "description": "基线天数",
+        "type": "int",
+        "default": 7,
+        "hint": "用过去多少天算正常均值；历史不足 3 天不触发基线类规则。",
+        "invisible": true
+      },
+      "rule_resting_hr_high": {
+        "description": "检测静息心率偏高",
+        "type": "bool",
+        "default": true,
+        "hint": "需要基线。默认开。",
+        "invisible": true
+      },
+      "resting_hr_z": {
+        "description": "静息心率 z 阈值",
+        "type": "float",
+        "default": 2.0,
+        "hint": "越高越不敏感，默认 2.0。",
+        "invisible": true
+      },
+      "rule_sleep_low": {
+        "description": "检测睡眠不足",
+        "type": "bool",
+        "default": true,
+        "hint": "需要基线。默认开。",
+        "invisible": true
+      },
+      "sleep_short_min": {
+        "description": "比平时少睡多少分钟算不足",
+        "type": "int",
+        "default": 90,
+        "hint": "默认少 90 分钟。",
+        "invisible": true
+      },
+      "rule_hrv_low": {
+        "description": "检测 HRV 偏低",
+        "type": "bool",
+        "default": false,
+        "hint": "需要基线。默认关，避免误报。",
+        "invisible": true
+      },
+      "hrv_z": {
+        "description": "HRV z 阈值",
+        "type": "float",
+        "default": 1.5,
+        "hint": "默认 1.5，越小越敏感。",
+        "invisible": true
+      },
+      "rule_spo2_low": {
+        "description": "检测血氧偏低",
+        "type": "bool",
+        "default": true,
+        "hint": "绝对阈值，不依赖基线。",
+        "invisible": true
+      },
+      "spo2_threshold": {
+        "description": "血氧阈值（%）",
+        "type": "int",
+        "default": 95,
+        "hint": "低于这个值才提醒，默认 95。",
+        "invisible": true
+      },
+      "hr_spike_enabled": {
+        "description": "检测心率骤升",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关，避免活动时误报。",
+        "invisible": true
+      },
+      "rule_late_night": {
+        "description": "检测昨晚熬夜",
+        "type": "bool",
+        "default": true,
+        "hint": "按入睡时间判断。",
+        "invisible": true
+      },
+      "late_night_bedtime_min": {
+        "description": "几点后入睡算熬夜（分钟）",
+        "type": "int",
+        "default": 30,
+        "hint": "默认 00:30 后。填 30 表示 00:30。",
+        "invisible": true
+      },
+      "rule_late_night_realtime": {
+        "description": "深夜实时提醒",
+        "type": "bool",
+        "default": true,
+        "hint": "她此刻还没睡且心率偏高时提醒。",
+        "invisible": true
+      },
+      "late_night_start_time": {
+        "description": "深夜实时开始时间",
+        "type": "string",
+        "default": "01:00",
+        "hint": "格式 HH:MM，默认 01:00。",
+        "invisible": true
+      },
+      "late_night_end_time": {
+        "description": "深夜实时结束时间",
+        "type": "string",
+        "default": "05:00",
+        "hint": "格式 HH:MM，默认 05:00。",
+        "invisible": true
+      },
+      "late_night_hr_ratio": {
+        "description": "夜间心率倍率",
+        "type": "float",
+        "default": 1.15,
+        "hint": "高于静息心率的这个倍数才算偏高。",
+        "invisible": true
+      },
+      "rule_period_started": {
+        "description": "经期开始提醒",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开。",
+        "invisible": true
+      },
+      "period_daily_care": {
+        "description": "经期每日关怀",
+        "type": "bool",
+        "default": true,
+        "hint": "经期期间每天一条；不占每日上限。",
+        "invisible": true
+      },
+      "period_daily_step_threshold": {
+        "description": "经期步数阈值",
+        "type": "int",
+        "default": 7000,
+        "hint": "超过这个步数就提醒她躺下歇着。",
+        "invisible": true
+      },
+      "rule_period_soon": {
+        "description": "经期临近提醒",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开。",
+        "invisible": true
+      },
+      "period_soon_days": {
+        "description": "提前几天提醒",
+        "type": "int",
+        "default": 2,
+        "hint": "距预测经期还剩几天内提醒。",
+        "invisible": true
+      },
+      "period_soon_max_stale_days": {
+        "description": "数据陈旧上限（天）",
+        "type": "int",
+        "default": 5,
+        "hint": "数据太旧就不提醒，避免经期已到还在说快来了。",
+        "invisible": true
+      },
+      "chat_hint_max_items": {
+        "description": "每轮最多提几条",
+        "type": "int",
+        "default": 2,
+        "hint": "聊天里最多顺口提几个健康要点。",
+        "invisible": true
+      },
+      "chat_hint_ttl_hours": {
+        "description": "同一要点静默（小时）",
+        "type": "float",
+        "default": 6.0,
+        "hint": "同一件事几小时内不重复提。",
+        "invisible": true
+      },
+      "chat_hint_dedup_push": {
+        "description": "聊天提过就不单独推",
+        "type": "bool",
+        "default": true,
+        "hint": "当天聊天里提过，就不再发主动关怀。",
+        "invisible": true
+      },
+      "activity_low_max_steps": {
+        "description": "低于多少步算「没动」",
+        "type": "int",
+        "default": 500,
+        "hint": "当天步数低于此值，会提示她几乎在家待着。",
+        "invisible": true
+      },
+      "activity_slight_max_steps": {
+        "description": "低于多少步算「只走一点」",
+        "type": "int",
+        "default": 3000,
+        "hint": "介于「没动」和此值之间，提示她基本没出门。",
+        "invisible": true
+      },
+      "activity_high_min_steps": {
+        "description": "高于多少步算「走很多」",
+        "type": "int",
+        "default": 6000,
+        "hint": "达到此值，提示她可能一直在外面，记得歇歇。",
+        "invisible": true
+      },
+      "activity_skip_before_hour": {
+        "description": "几点前不判定",
+        "type": "int",
+        "default": 12,
+        "hint": "上午步数天然少，过了这个整点才可能提活动。",
+        "invisible": true
       }
     }
   },
@@ -694,6 +751,18 @@
         "description": "旧版配置：care_target_umo（勿改）",
         "type": "string",
         "default": "",
+        "invisible": true
+      },
+      "percept_enabled": {
+        "description": "旧版配置：percept_enabled（勿改）",
+        "type": "bool",
+        "default": true,
+        "invisible": true
+      },
+      "percept_dry_run": {
+        "description": "旧版配置：percept_dry_run（勿改）",
+        "type": "bool",
+        "default": true,
         "invisible": true
       }
     }

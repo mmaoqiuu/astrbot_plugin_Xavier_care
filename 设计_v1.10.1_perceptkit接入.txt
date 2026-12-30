@@ -1,0 +1,130 @@
+Xavier_care 接入 perceptkit —— 实施设计 v1.10.1（在 v1.10.0 上按你 4 条意见修订）
+================================================================================
+修订点：① care_guard 返回码映射；② store_report 改为按天读全量；③ WakePort 接管后补记账；
+④ 自定义规则一律用 lt / gt。原有「只加不改、总开关、影子优先」不变。
+
+一、本次要做什么（与 v1.10.0 相同）
+1. 新增判断层适配器，把手机上报的数据交给 perceptkit 判断「值不值得叫醒」。
+2. 先影子模式：只落库、只打日志，不推送，与 monitor 并存对照。
+3. 现有采集端口、看板、check_health、经期逻辑、care_guard 闸门全部不动。
+4. 加总开关 perceptkit_enabled，关掉即回到 v1.9.0 行为。
+
+二、文件改动清单
+新增 percept_adapter.py
+  A. LocalStoragePort —— sqlite3 实现，库文件 data/perceptkit.db
+     - 单连接 + 单事务锁，全部方法同步实现，只由本进程适配器访问；不加多进程。
+     - 表：reports / observations / current / dedupe_identity / outbox / receipts /
+           conflicts / aggregates / rule_states / sync_state / calendar / reminders
+     - 关键点：enqueue_event 幂等（event_id 主键 + INSERT OR IGNORE）；
+               claim_pending_event 用租约（lease_until）+ claim_token 抢占；
+               record_wake_receipt 落回执并更新状态；状态转移一律走
+               perceptkit.contracts.delivery.assert_transition 校验，非法转移直接抛。
+  B. XavierWakePort —— 实现 wake(event, attempt) -> WakeReceipt
+     注入管线仍复用 main._trigger_event_wakeup(prompt)，不自建发送通道。
+  C. build_kit() —— 规则 = perceptkit.rules.defaults 默认集 + 自定义健康规则（见第五节）。
+  D. on_report(data_dir, date_str) —— 上报入库的入口（见第三节修正②）。
+
+改 main.py（四处挂钩）
+  1. initialize：perceptkit_enabled 为真则 build_kit()，失败只 warning。
+  2. _handle_report：store_report 成功后，对 saved_days 里每一天调
+     adapter.on_report(self._data_dir, day)。（注意：这里只有 Path，不是 rec）
+  3. _monitor_tick（或独立 loop）每个 tick 末尾：
+     kit.dispatch_pending(worker_id="xavier_care", now=now)，异常只 log。
+  4. 新增 /health percept：ingest 次数、pending 数、最近一条 change_note、影子/正式。
+
+改 _conf_schema.json（guard 组）
+  - perceptkit_enabled：bool，默认 false
+  - perceptkit_shadow_mode：bool，默认 true
+改 requirements.txt（perceptkit>=0.1.0，缺包不影响插件）
+改 metadata.yaml / CHANGELOG.md（v1.10.1）
+
+三、你点的四个细节，落到代码里怎么做
+
+修正① care_guard 返回码映射（核心，XavierWakePort.wake 内）
+  allowed, reason = self.guard.check(alert_type)
+  # 依现有 care_guard._check_inner 的四类原话解析：
+  #   簇冷却 —— 「「X」簇冷却中，还剩 3.2 小时」
+  #   每日上限 —— 「今天已经推了 2 条，达每日上限」
+  #   最小间隔 —— 「距上一条关怀不到 180 分钟，还需等 42 分钟」
+  #   对话互斥 —— 「最近 1.2 分钟有人在聊，先不插话」
+  规则：
+   - reason 含「簇冷却」或「每日上限」→ 直接 conversation_suppressed
+     （重试无用，不进死信，不占额度）
+   - reason 含「不到」→ 取「还需等 N 分钟」的 N；解析失败按 999 处理
+     · N <  15 → enqueue_failed（让 kit 退避后重投）
+     · N >= 15 → conversation_suppressed
+   - reason 含「有人在聊」→ 剩余 = dialog_guard_minutes - 已聊分钟数
+     · 剩余 <  15 → enqueue_failed
+     · 剩余 >= 15 → conversation_suppressed
+   - check 本身异常/未启用（返回 True）→ 进入注入流程
+  说明：conversation_suppressed 是终态、释放额度占位；enqueue_failed 才回 pending
+  重试，次数用尽自动 dead_letter（由 kit 的 next_state_for_receipt 决定，我们不插手）。
+
+修正② store_report 增量合并
+  - 适配器入口签名定为 on_report(self, data_dir: Path, date_str: str) -> None，
+    绝不接收 store_report 返回的增量 rec。
+  - 内部：rec = health_logic.load_by_date(data_dir, date_str)；rec 为空则 return。
+  - 再由 to_percept_report(rec) 映射成标准上报（缺失字段标 not-observed，不写 0）。
+  - main 侧改动因此是：for day in saved_days: adapter.on_report(self._data_dir, day)。
+
+修正③ 接管后的记账（最容易漏，写死顺序）
+  wake() 流程：
+  1) 影子模式 → 只 log 四态结果 + change_note + glance，返回 conversation_suppressed。
+  2) 过闸门（修正①）。
+  3) 过闸门后拼 prompt → await self._trigger_event_wakeup(prompt)。
+  4) ok 为真：
+       self.guard.mark(alert_type)                 # 冷却是同一份 state，必须补
+       self._log_care(alert, umo, True, via="percept")
+       logger.info(...)
+       返回 accepted
+     注入失败：退兜底文案直发（沿用现有 fallback_care），成功仍算 accepted 并记账；
+       仍失败 → self._log_care(alert, umo, False, via="percept") + enqueue_failed
+       （不调 guard.mark，避免白扣额度）
+  5) duplicate：本进程内按 event_id 记录已处理集合，重复直接回 duplicate，不重复注入。
+
+修正④ 自定义规则算子
+  - perceptkit.rules.defaults 里没有血氧 / 静息心率，自定义规则必须自己写，
+    且一律用 lt / gt，禁止用 < / >（否则被当成非法表达式或静默不触发）。
+  - 自定义四条（均为单 subject，首次触发后靠 streak/去重压住）：
+    · spo2_low      : blood_oxygen_pct lt 95              （≥3 天不足基线时可调 94）
+    · resting_hr_up : resting_hr gt 基线+8（运行时算好绝对阈值再传 gt，规则里不放公式）
+    · sleep_drop    : sleep_duration_min lt 300 且比 7 日均值少 90（拆成绝对阈值 + 趋势规则）
+    · late_bedtime  : bedtime_minutes gt 120（凌晨 2 点后）或 lt 60（0 点后入睡的第二种写法）
+  - 每条规则固定 definition_id + version，改语义必须升 version，否则 archive 冲突。
+
+四、数据流
+手机 POST /health/report
+ → health_logic.store_report（原有，存 JSON，只给 Path）
+ → for day in saved_days: adapter.on_report(data_dir, day)
+     → load_by_date 读全量 → to_percept_report → kit.ingest（写 perceptkit.db，事件进 outbox）
+ → 每个 tick: kit.dispatch_pending(worker_id="xavier_care")
+ → XavierWakePort.wake
+     ├ 影子：log 四态 + change_note，sc
+     └ 正式：care_guard → 注入（提示词口径同 v1.10.0，不给数字）→ mark + _log_care
+
+五、验收标准
+Phase 1（影子）
+  - 上报后 perceptkit.db 有数据；日志有四态与 change_note；无报错。
+  - 原有推送 / 看板 / check_health 行为不变（对照一天）。
+Phase 2（接管）
+  - 簇冷却、每日上限 → 日志显示 conversation_suppressed，且不进死信、不涨 pending。
+  - 最小间隔剩余 <15 分钟 → 日志显示 enqueue_failed，下个 tick 重投；
+    连续失败达上限进 dead_letter，日志可查。
+  - 不重复推送、没戴表不误报、唤醒文案无原始数字。
+  - 接管成功后 guard 的 clusters / daily 与 care_log.jsonl 都有对应记录
+    （用 /health care log 与 care_guard.status_lines 双向核对）。
+Phase 3（收尾）
+  - 稳定 1~2 周后再精简 monitor 重复判定；care_guard 与经期逻辑永久保留。
+
+六、风险与兜底
+1. perceptkit API 变动：import 全包 try，失败仅提示「未启用」。
+2. sqlite 并发：单进程单连接 + 事务锁；WAL 模式；写失败只 warning 不崩主流程。
+3. 两个开关默认关闭（enabled=false / shadow=true），重载不改现有行为。
+4. 影子模式下 wake 一律返回 conversation_suppressed，绝不触发真实注入。
+
+七、开工顺序
+1. 写 LocalStoragePort（sqlite）+ 建表；用 conformance/memory 做对照自测。
+2. 写 XavierWakePort（含修正①③）+ to_percept_report（修正②）。
+3. 写自定义规则（修正④）与 build_kit。
+4. 本地脚本跑通 ingest → dispatch_pending → WakePort（假 guard / 假注入）。
+5. 接 main.py 三处挂钩 + /health percept，交给你重载测试。

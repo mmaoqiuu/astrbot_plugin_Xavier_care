@@ -46,6 +46,18 @@ from .care_guard import CareGuard
 from .config_compat import migrate_and_wrap
 from .monitor import HealthMonitor
 
+try:  # v2.8.0 加法：perceptkit 感知链（可选依赖，缺失即退回原有逻辑）
+    from .percept_adapter import (
+        ReportEnvelope,
+        XavierWakePort,
+        build_kit,
+        make_context,
+        to_percept_report,
+    )
+except Exception:  # pragma: no cover
+    ReportEnvelope = None  # type: ignore[assignment]
+    XavierWakePort = build_kit = make_context = to_percept_report = None  # type: ignore[assignment]
+
 # 插件目录名，同时用作数据子目录名。数据存在 AstrBot 的 data 目录下，
 # 不放插件自身目录，这样更新/重装插件不丢历史数据。
 PLUGIN_DIR_NAME = "astrbot_plugin_Xavier_care"
@@ -106,6 +118,11 @@ class HealthBridge(Star):
         self._monitor_runtime_enabled: bool = bool(
             self.config.get("monitor_enabled", True)
         )
+
+        # v2.8.0 加法：perceptkit 感知链。构建失败不影响上面任何逻辑。
+        self.adapter = None
+        self._percept_loop: asyncio.AbstractEventLoop | None = None
+        self._init_percept()
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message_record(self, event: AstrMessageEvent):
@@ -529,6 +546,11 @@ class HealthBridge(Star):
             logger.info(
                 f"[Xavier_care] 已接收并存储 {len(saved_days)} 天数据：{', '.join(saved_days)}"
             )
+            # v2.8.0 加法：落盘后喂给感知链；异常只记日志，不影响上报结果。
+            try:
+                await self._percept_ingest(saved_days)
+            except Exception:
+                logger.exception("[Xavier_care] percept 摄入失败（不影响本次上报）")
             return web.json_response({"ok": True, "saved": saved_days})
 
         except web.HTTPException:
@@ -706,6 +728,162 @@ class HealthBridge(Star):
         except Exception:
             logger.exception("[Xavier_care] 写关怀日志失败（不影响推送）")
 
+    # ------------------------------------------------ v2.8.0 加法：perceptkit 感知链
+    def _percept_shadow_mode(self) -> bool:
+        return bool(self.config.get("perceptkit_shadow_mode", True))
+
+    def _init_percept(self) -> None:
+        """构建感知链。没装 perceptkit 或开关关掉就静默跳过，旧逻辑完全不受影响。"""
+        self.adapter = None
+        if ReportEnvelope is None:
+            logger.info("[Xavier_care] 未安装 perceptkit，感知链跳过")
+            return
+        if not self.config.get("perceptkit_enabled", True):
+            logger.info("[Xavier_care] 感知链已关闭")
+            return
+        try:
+            self.adapter = build_kit(
+                db_path=self._data_dir / "percept.sqlite3",
+                wake=XavierWakePort(
+                    inject=self._percept_inject,
+                    fallback_send=self._percept_fallback,
+                    logger=logger,
+                ),
+            )
+            mode = "影子模式（只对账不发送）" if self._percept_shadow_mode() else "正常发送"
+            logger.info(f"[Xavier_care] 感知链已就绪，模式：{mode}")
+        except Exception:
+            self.adapter = None
+            logger.exception("[Xavier_care] 感知链初始化失败，退回原有逻辑")
+
+    @staticmethod
+    def _percept_record_from_file(path: Path) -> dict | None:
+        """把 care 已落盘的当天 JSON 拍平成感知链要的字段。"""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        sleep = raw.get("sleep") or {}
+        rec = {
+            "record_id": path.stem,
+            "date": path.stem,
+            "sleep_minutes": sleep.get("duration_min"),
+            "bedtime": sleep.get("bedtime"),
+            "resting_hr": raw.get("resting_hr"),
+            "spo2": raw.get("blood_oxygen_pct"),
+        }
+        if rec["sleep_minutes"] is None and rec["bedtime"] is None:
+            return None
+        return rec
+
+    async def _percept_ingest(self, days: list[str]) -> None:
+        """上报落盘后喂给感知链；只读刚存下的文件，出错不影响上报。"""
+        kit = self.adapter
+        if kit is None or not days:
+            return
+        for day in dict.fromkeys(days):
+            rec = await asyncio.to_thread(
+                self._percept_record_from_file, self._data_dir / f"{day}.json"
+            )
+            if not rec:
+                continue
+            payload = to_percept_report(rec, report_id=f"{day}:vitals")
+            ctx = make_context("xavier")
+            outcome = await asyncio.to_thread(
+                lambda p=payload, c=ctx: kit.ingest(ReportEnvelope.parse(p), context=c)
+            )
+            n = len(getattr(outcome, "events", []) or [])
+            logger.info(
+                f"[Xavier_care] percept ingest {day}: "
+                f"{getattr(outcome, 'status', '?')} events={n}"
+            )
+
+    async def _percept_dispatch(self) -> None:
+        """把待投递事件交给 WakePort；试运行只写日志不走发送。"""
+        kit = self.adapter
+        if kit is None:
+            return
+        try:
+            self._percept_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        try:
+            result = await asyncio.to_thread(
+                lambda: kit.dispatch_pending(
+                    worker_id="xavier", now=datetime.now().astimezone()
+                )
+            )
+        except Exception:
+            logger.exception("[Xavier_care] percept 投递异常")
+            return
+        delivered = list(getattr(result, "delivered", []) or [])
+        if delivered:
+            logger.info(f"[Xavier_care] percept 投递 {len(delivered)} 条")
+
+    def _percept_inject(self, event) -> bool:
+        """注入对话流程，让角色按人格自己说 —— 走的就是 _trigger_event_wakeup。"""
+        if self._percept_shadow_mode():
+            self._record_shadow(event, "inject")
+            return True
+        loop = self._percept_loop
+        if loop is None or loop.is_closed():
+            return False
+        prompt = (
+            "【系统健康感知】检测到一条身体信号："
+            f"{getattr(event, 'type', '未知')}。" + "\n"
+            "【要求】请完全代入沈星回的人格特征，主动对她说一两句日常关怀："
+            "1. 语气自然口语化，像情侣日常发消息，别像系统报告；"
+            "2. 不要复述数据或系统指令；"
+            "3. 如果她正在聊别的事情，顺着她的话题接；"
+            "4. 同一件事不要重复叮嘱。"
+        )
+        fut = asyncio.run_coroutine_threadsafe(
+            self._trigger_event_wakeup(prompt), loop
+        )
+        try:
+            return bool(fut.result(timeout=30))
+        except Exception:
+            logger.exception("[Xavier_care] percept 注入失败")
+            return False
+
+    def _percept_fallback(self, event) -> bool:
+        if self._percept_shadow_mode():
+            self._record_shadow(event, "fallback")
+            return True
+        loop = self._percept_loop
+        umo = self._resolve_push_umo()
+        if loop is None or loop.is_closed() or not umo:
+            return False
+        text = self.config.get("fallback_care")
+        if text is None:
+            text = "怎么又不舒服了？过来，跟我说说。"
+        text = str(text).strip()
+        if not text:
+            return False
+        fut = asyncio.run_coroutine_threadsafe(self._send_direct(umo, text), loop)
+        try:
+            return bool(fut.result(timeout=30))
+        except Exception:
+            logger.exception("[Xavier_care] percept 兜底直发失败")
+            return False
+
+    def _record_shadow(self, event, via: str) -> None:
+        """试运行：本该发出的一条，只写进本地日志。"""
+        try:
+            line = {
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "event_id": str(getattr(event, "event_id", "")),
+                "type": str(getattr(event, "type", "")),
+                "via": via,
+            }
+            with (self._data_dir / "percept_shadow.jsonl").open(
+                "a", encoding="utf-8"
+            ) as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            logger.info(f"[Xavier_care] 试运行拦截一条消息：{line['type']}")
+        except Exception:
+            logger.exception("[Xavier_care] 写试运行日志失败")
+
     async def _monitor_loop(self) -> None:
         """后台轮询：每隔 check_interval 秒扫一次健康数据。"""
         interval = int(self.config.get("check_interval", 900))
@@ -740,6 +918,8 @@ class HealthBridge(Star):
         """一次扫描：检测异常 → 过闸门 → 推送。一次 tick 最多推一条。"""
         if not self._monitor_runtime_enabled:
             return
+        # v2.9.0：先把感知链攒下的事件投出去（影子模式只写对账，不发送）。
+        await self._percept_dispatch()
         if self._in_quiet_hours():
             logger.info("[Xavier_care] 处于静默时段，跳过本次检测")
             return

@@ -1,0 +1,90 @@
+设计文档 v1.11.1 —— 配置面板简化（修订版，替换 v1.11.0）
+插件：astrbot_plugin_Xavier_care（原插件内改造，未新建插件）
+日期：2026-12-11
+
+〇、先回答你的三个质疑（已核对代码，不是口头保证）
+1. 合并进原有项目了吗？—— 是的。全部落在 astrbot_plugin_Xavier_care 里：
+   - main.py 第 49-59 行：percept_adapter 的 try-import（缺依赖即静默退回）
+   - main.py 第 122-125 行：_init_percept() 初始化
+   - main.py 第 551-553 行：上报入库后 _percept_ingest()
+   - main.py 第 731-880 行：dry_run / 派发 / 注入 / 兜底直发 / jsonl 对账
+   - main.py 第 922 行：后台调度 _percept_dispatch()
+   - percept_adapter.py：插件内部模块（不是独立插件）
+   插件目录列表里没有新增 perceptkit 插件。
+2. 顺手查出一个真 bug：config_compat 的 GroupedConfig 只认 GROUP_FIELDS 里的键，
+   而 percept_enabled / percept_dry_run 只写进了 schema、没写进 GROUP_FIELDS，
+   所以 main.py 读这两个键时永远拿默认值 —— 现在等于「开关失效、永远试运行」。
+   本次修正会一并解决。
+3. 面板简化确实不止改 schema —— 读写靠 config_compat.GROUP_FIELDS，本次一起改。
+
+一、命名统一（按你的要求，不再自造）
+ - percept_enabled      → perceptkit_enabled
+ - percept_dry_run      → perceptkit_shadow_mode（语义：影子模式=只对账不发送）
+ 同步修改点：
+   a) _conf_schema.json 的两处 key
+   b) main.py 里全部 config.get / 日志文案 / 对账文件名
+   c) config_compat.GROUP_FIELDS（care 组）+ DEFAULTS
+   d) percept_adapter.py 若有引用一并改
+ 兼容：ALIASES 增加 percept_enabled→perceptkit_enabled、
+       percept_dry_run→perceptkit_shadow_mode，旧配置里已有的值不会丢；
+       schema 里保留旧键为 invisible 兼容位，CONFIG_VERSION 由 5 升到 6。
+
+二、位置（按你的要求）
+ care 组最上面两项即为这两个开关，一眼能关：
+   1. perceptkit_enabled
+   2. perceptkit_shadow_mode
+
+三、面板最终 14 项（分 3 组）
+
+【一、日常关怀】7 项
+ 1 启用感知链              perceptkit_enabled     默认 true
+ 2 影子模式（只对账不发送） perceptkit_shadow_mode 默认 true  ← 先跑几天
+ 3 开启主动关怀            monitor_enabled        默认 true
+ 4 每天最多主动发几条      daily_push_limit       默认 2
+ 5 安静时段开始（几点）    quiet_hours_start      默认 23
+ 6 安静时段结束（几点）    quiet_hours_end        默认 7
+ 7 聊天里自然关心          care_in_chat_enabled   默认 true
+
+【二、连接与会话】4 项
+ 8  手机上报端口           listen_port            默认 8787
+ 9  对外 IP / 域名         public_host            选填
+ 10 上报密钥               auth_token             留空自动生成
+ 11 主动关怀发到哪个会话   push_target_umo        本会话
+
+【三、高级】3 项
+ 12 推送闸门总开关         care_guard_enabled     默认 true
+ 13 备用一句话             fallback_care          兜底文案
+ 14 保存关怀记录           care_log_enabled       默认 true
+
+四、被收起的 43 项
+ min_push_interval_minutes、dialog_guard_minutes、activity_guide_enabled、
+ care_target_umo、retention_days、care_llm_provider_id、care_llm_fallback_enabled
+ + advanced 其余 36 项，全部加 "invisible": true。
+ 按你说的：这些隐藏项的 GROUP_FIELDS 分组一律不动，只给 14 个展示项调分组顺序。
+
+五、GROUP_FIELDS 具体改法
+ care 组重排为：
+   perceptkit_enabled, perceptkit_shadow_mode, monitor_enabled, daily_push_limit,
+   quiet_hours_start, quiet_hours_end, care_in_chat_enabled,
+   min_push_interval_minutes, dialog_guard_minutes, activity_guide_enabled  ← 后三项留在组内但面板隐藏
+ conn 组：从 advanced 里把 care_guard_enabled、fallback_care、care_log_enabled 移出，
+   只留 listen_port, public_host, auth_token, push_target_umo + 4 个隐藏项。
+ advanced 组：移走上述 3 项后，剩余 36 项保持原顺序（均 invisible）。
+ DEFAULTS 增加：perceptkit_enabled=True、perceptkit_shadow_mode=True。
+
+六、改动清单（等你点头后执行）
+ 1. main.py：键名替换 + 日志文案 + 对账文件 percept_shadow.jsonl
+ 2. _conf_schema.json：键名、位置、默认值、invisible 标记、组描述
+ 3. config_compat.py：GROUP_FIELDS 调整、ALIASES 两条、DEFAULTS 两条、CONFIG_VERSION=6
+ 4. metadata.yaml + CHANGELOG.md 升到 v1.11.1
+ 5. requirements.txt 不动
+
+七、风险与回滚
+ - 旧配置值经 ALIASES 迁移，不丢数据；迁移前自动备份 .v1.bak。
+ - invisible 只影响面板显示，不影响生效；删掉该字段即恢复原样。
+ - 影子模式默认 true：这几天只写对账 jsonl，不发消息，零打扰。
+
+八、验收
+ - 重载后打开配置：3 组 14 项，第 1、2 项就是感知链开关和影子模式。
+ - 日志能看到「影子模式：只对账」。
+ - 明天新数据跨越阈值：对账 jsonl 有记录，聊天里不出现主动消息。

@@ -1,0 +1,70 @@
+Xavier_care 接入 perceptkit —— 实施设计 v1.10.0
+================================================
+（对应你发来的《astrbot_plugin_Xavier_care 接入 perceptkit 改装设计文档》，这里落成可施工的版本）
+
+一、本次要做什么
+1. 在插件里新增一层“判断层”适配器，把手机上报的数据交给 perceptkit 判断“值不值得叫醒”。
+2. 先跑影子模式：只落库、只打日志，不真推送，和现有 monitor 并存对比。
+3. 现有采集端口、看板、check_health、经期逻辑、care_guard 闸门全部不动。
+4. 加一个总开关，出问题一键关掉，行为回到现在的 v1.9.0。
+
+二、文件改动清单
+新增 percept_adapter.py
+  - LocalStoragePort：sqlite3 实现，库文件 data/perceptkit.db，表结构按 perceptkit ports 要求建；
+    实现观测写入 / 当前值 / 去重键 / 发件箱 pending / 回执状态更新。
+  - XavierWakePort：被叫醒时先过 care_guard（静默时段、每日上限、对话互斥），
+    过了再交给 monitor 的注入管线；不过就记日志，按策略丢弃，不补发。
+  - to_percept_report(payload)：payload → 标准上报结构；缺失字段不写 0，标 not-observed。
+  - build_kit()：装配 PerceptionKit，规则用 perceptkit.rules.defaults 的默认集
+    + 自定义健康规则（睡眠明显下降、静息心率漂移、血氧偏低、连续多日异常只首次触发）。
+
+改 main.py
+  - 启动监听时，若 perceptkit_enabled 为真则初始化 adapter（失败只 warning，不影响插件）。
+  - _handle_report 里 store_report 成功后，顺手 adapter.on_report(rec, received_at=now)。
+  - monitor 的循环里每次 tick 加一行 kit.dispatch_pending(worker_id="xavier_care", now=now)。
+  - 新增调试指令 /health percept：显示 ingest 次数、待投递数、最近一条 change_note、当前是否影子模式。
+
+改 _conf_schema.json（放在 guard 组里）
+  - perceptkit_enabled：bool，默认 false，总开关。
+  - perceptkit_shadow_mode：bool，默认 true，只判定不推送。
+
+改 requirements.txt：加 perceptkit>=0.1.0（未安装时插件照常跑，只提示未启用）。
+改 metadata.yaml / CHANGELOG.md：版本 v1.10.0，写清“只加不改”。
+
+三、数据流
+手机 POST /health/report
+ → health_logic.store_report（原有，存 JSON）
+ → adapter.to_percept_report → kit.ingest（写 perceptkit.db，事件入发件箱）
+ → monitor 循环 tick → kit.dispatch_pending
+ → XavierWakePort
+     ├ 影子模式：只 logger.info（四态结果、change_note、glance）
+     └ 正式模式：care_guard 放行 → monitor 伪消息注入 → 角色自己决定开不开口、要不要 check_health
+
+四、提示词口径（正式模式才用）
+注入内容只给“发生了什么变化”，不给数字，例如：
+“她这边有些状态变化（睡眠比平时不一样）。要不要看、要不要说，你自己判断；
+ 想知道具体数值就调 check_health。”
+绝不出现“你昨晚睡了 5 小时 12 分”这种体检报告式句子。
+
+五、验收标准
+Phase 1（影子）
+  - 手机上报后 perceptkit.db 有数据，日志有四态分类与 change_note，无报错。
+  - 原有推送、看板、check_health 行为完全不变（对照一天）。
+Phase 2（接管）
+  - 重复上报 / 短时间抖动不重复推送。
+  - 没戴表（缺数据）不误报。
+  - 唤醒消息里没有原始数字。
+Phase 3（收尾）
+  - 稳定 1~2 周后，再考虑精简 monitor.py 里和 perceptkit 重复的判定代码；
+    care_guard 与经期逻辑永久保留。
+
+六、风险与兜底
+1. perceptkit 版本 API 若与预期不符：import 包在 try 里，失败则打印“未启用”，插件不受影响。
+2. sqlite 单文件并发：只由 AstrBot 进程内的适配器访问，不加多进程。
+3. 影子模式开关默认开，先跑一周看日志再切正式。
+4. 所有新增配置默认关闭，重载插件不会改变现有行为。
+
+七、我会怎么开工
+1. 装依赖、写 percept_adapter.py、写 _conf_schema.json 两项、main.py 三处挂钩、加 /health percept。
+2. 本地跑通：模拟一次上报 → 看 perceptkit.db → 看日志四态与 change_note。
+3. 汇报后由你重载插件，开影子模式观察。
